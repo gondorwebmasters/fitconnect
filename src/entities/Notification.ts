@@ -14,7 +14,9 @@ export class Notification extends BaseEntity {
   @Property({ type: t.string })
   title!: string;
 
-  @Property({ type: t.string })
+  // `text`: el backoffice admite cuerpos de hasta 400 caracteres y un
+  // varchar(255) hacía fallar el insert (y con él todo el envío).
+  @Property({ type: t.text })
   message!: string;
 
   @Property({ type: t.string, nullable: true })

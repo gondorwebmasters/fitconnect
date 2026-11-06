@@ -1,3 +1,4 @@
+import { deleteExpiredOidcPayloads } from '../oidc/adapter';
 import { MikroORM } from '@mikro-orm/core';
 import cron from 'node-cron';
 
@@ -25,6 +26,9 @@ export const cronFunctions = async (orm: MikroORM) => {
         console.log(
           `🧹 [Cron] Se eliminaron ${deletedTokens} refresh tokens expirados de la base de datos.`
         );
+
+        const deletedOidc = await deleteExpiredOidcPayloads(orm);
+        console.log(`🧹 [Cron] ${deletedOidc} payloads OIDC expirados eliminados.`);
 
         await Promise.all([
           storeNews(createRetryingEntityManager(orm, true), 3, [1, 2, 3, 4]),

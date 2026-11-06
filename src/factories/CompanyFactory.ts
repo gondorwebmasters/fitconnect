@@ -13,6 +13,8 @@ export class CompanyFactory extends Factory<Company> {
   protected definition(): Partial<Company> {
     return {
       name: faker.company.name(),
+      // `code` es único: sin él todas las compañías quedan con '' y chocan.
+      code: faker.string.alphanumeric({ length: 6, casing: 'upper' }),
       address: faker.location.streetAddress(true),
       phoneNumber: faker.phone.number(),
       email: faker.internet.email(),

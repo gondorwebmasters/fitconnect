@@ -45,7 +45,7 @@ export class UserSeeder extends Seeder {
           isBlocked: false,
           isVerified: true,
           fullName: 'Rafa',
-          companies: [createdCompanies[i]],
+          // La pertenencia al gimnasio la da el UserRole (pivote de `companies`).
           isSuperAdmin: true,
         });
 
@@ -89,8 +89,6 @@ export class UserSeeder extends Seeder {
             });
             PollsCreated = true;
           }
-          user.companies.set([company]);
-
           user.roles.set([
             em.create<UserRole>(UserRole, {
               role: UserRoleEnum.STANDARD,

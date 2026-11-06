@@ -5,6 +5,6 @@ import { Poll } from '../entities/Poll';
 
 export class PollSeeder extends Seeder {
   async run(em: EntityManager): Promise<void> {
-    await em.findAll(Poll);
+    await em.findAll(Poll, { filters: false });
   }
 }

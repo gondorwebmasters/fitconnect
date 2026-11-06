@@ -16,6 +16,7 @@ import { useServer } from 'graphql-ws/use/ws';
 import moment from 'moment-timezone';
 import { WebSocketServer } from 'ws';
 
+import { createOidcProvider, OIDC_MOUNT_PATH } from './config/oidc';
 import { graphqlCorsOptions, webhookCorsOptions } from './config/cors.config';
 import { registerBillingCrons } from './crons/billing.cron';
 import { registerPromotionCrons } from './crons/promotion.cron';
@@ -23,6 +24,7 @@ import resolvers from './graphql/resolvers';
 import { typeDefs } from './graphql/schema/schema';
 import { middleware } from './middlewares';
 import { registerRoutes } from './routes';
+import { createOidcInteractionRouter } from './routes/oidc-interaction.routes';
 import { PaymentProcessor } from './services/payment-processor.interface';
 import { StripeProcessor } from './services/stripe.processor';
 import { CurrentUser } from './types/common.type';
@@ -150,6 +152,12 @@ const startServer = async () => {
   // Stripe necesita el body como Buffer para verificar la firma
   app.use('/webhooks/stripe', express.raw({ type: 'application/json' }));
   app.use(createStripeWebhookRouter(orm, stripeProcessor));
+
+  // ── 1b. Identity Provider OIDC (Fitconnect como SSO) ──────────────────
+  // oidc-provider lee el body él mismo: debe ir ANTES de express.json().
+  const oidcProvider = await createOidcProvider(orm);
+  app.use('/interaction', createOidcInteractionRouter(orm, oidcProvider));
+  app.use(OIDC_MOUNT_PATH, oidcProvider.callback());
 
   // ── 2. Middleware general ─────────────────────────────────────────────
   app.use(express.json());

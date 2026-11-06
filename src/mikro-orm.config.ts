@@ -9,6 +9,8 @@ import { Customer } from './entities/Customer';
 import { Invoice } from './entities/Invoice';
 import { Message } from './entities/Message';
 import { Notification } from './entities/Notification';
+import { OauthClient } from './entities/OauthClient';
+import { OidcPayload } from './entities/OidcPayload';
 import { PaymentMethod } from './entities/PaymentMethod';
 import { Plan } from './entities/Plan';
 import { Poll } from './entities/Poll';
@@ -65,6 +67,8 @@ export default {
     UserRole,
     UserWeight,
     Notification,
+    OauthClient,
+    OidcPayload,
   ],
   clientUrl: isLocal ? undefined : process.env.DATABASE_URL,
   dbName: isLocal ? process.env.DB_NAME || 'postgres' : undefined,

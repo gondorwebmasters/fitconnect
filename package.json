@@ -119,6 +119,7 @@
     "moment-timezone": "^0.6.2",
     "node-cron": "^3.0.3",
     "nodemailer": "^8.0.4",
+    "oidc-provider": "^9.12.2",
     "pg": "8.13.1",
     "postgres": "^3.4.7",
     "react-content-loader": "^7.0.2",

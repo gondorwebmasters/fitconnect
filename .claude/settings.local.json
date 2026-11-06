@@ -1,0 +1,22 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(//home/juan/Proyectos/react-native/fitconnect/**)",
+      "Bash(graphify query *)",
+      "Bash(graphify get_node \"EmailService\")",
+      "Bash(graphify --help)",
+      "Bash(graphify explain *)",
+      "Bash(graphify path *)",
+      "Bash(node *)",
+      "Bash(git check-ignore *)",
+      "Bash(npx tsc *)",
+      "Bash(git stash *)",
+      "Read(//usr/local/n/versions/**)",
+      "Bash(command -v nvm)",
+      "Read(//home/juan/.nvm/versions/node/**)",
+      "Bash(npm run *)",
+      "Bash(tee /tmp/claude-1000/-home-juan-Proyectos-react-native-fitconnect-server/2ae84b94-2488-43f4-993b-e175d12f8cfa/scratchpad/client-check.log)",
+      "Bash(echo \"EXIT:$?\")"
+    ]
+  }
+}

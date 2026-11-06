@@ -1,0 +1,58 @@
+FITCONNECT COMO IDENTITY PROVIDER (OIDC / SSO) - INSTRUCCIONES
+================================================================
+
+QUE HAY IMPLEMENTADO
+- Entidades OauthClient y OidcPayload (src/entities/) + migracion
+  src/migrations/Migration20261008100000.ts
+- Adapter de oidc-provider (src/oidc/adapter.ts): clientes desde la tabla
+  oauth_client; sesiones/codes/grants/refresh tokens en oidc_payload
+- Provider (src/config/oidc.ts): authorization_code + refresh_token, PKCE
+  obligatorio, access token opaco, ID Token JWT (RS256), findAccount -> claims
+- Login y consentimiento: src/routes/oidc-interaction.routes.ts
+  (plantillas en src/oidc/interaction.templates.ts)
+- Montaje en src/index.ts, ANTES de express.json()
+- Cron diario: borra payloads OIDC caducados
+
+DECISIONES
+- Usuarios sin contrasena (Google/Apple) quedan fuera del SSO.
+- Claims: solo identidad basica (sub, email, email_verified, name, given_name,
+  family_name, preferred_username, picture, phone_number, updated_at).
+- El secreto del cliente se guarda CIFRADO (AES-256-GCM), no hasheado, porque
+  oidc-provider compara el secreto en claro.
+- oidc-provider 9 es ESM-only: se carga con import() dinamico.
+
+PASOS PARA PROBARLO
+1. Variables en .env:
+   OIDC_ISSUER=https://<tu-api>/oidc       (en local: http://localhost:4000/oidc)
+   OIDC_SECRETS_KEY=<cadena larga y aleatoria>
+   OIDC_COOKIE_KEYS=<clave1>,<clave2>       (separadas por comas)
+   OIDC_JWKS=<salida de: npx tsx src/scripts/generate-oidc-jwks.ts>
+   - Es clave PRIVADA: no commitear.
+   - En desarrollo, sin OIDC_JWKS ni OIDC_COOKIE_KEYS se usan claves efimeras
+     (los tokens dejan de valer al reiniciar). En produccion son obligatorias.
+
+2. Aplicar la migracion (comando habitual de MikroORM, p. ej.
+   npx mikro-orm migration:up). No se ha ejecutado todavia.
+
+3. Registrar la app cliente (ej. Fitkal):
+   npx tsx src/scripts/create-oauth-client.ts \
+     --name "Fitkal App" --redirect https://fitkal.app/callback
+   Opciones: --redirect (repetible), --public (sin secreto), --first-party
+   (salta la pantalla de consentimiento).
+   Muestra client_id y client_secret UNA sola vez.
+
+4. Discovery: <OIDC_ISSUER>/.well-known/openid-configuration
+
+5. En Fitkal: authorization code + PKCE, scopes "openid profile email
+   offline_access".
+
+PENDIENTE / RIESGOS
+- No se ha probado un flujo real completo (login, consentimiento, canje del
+  code); solo compilacion y 5 tests unitarios (src/oidc/__tests__).
+- Detras de un proxy, el rate limit del login necesita
+  app.set('trust proxy', ...) (no tocado).
+- oidc-provider sin tipos en CJS: declarado en src/types/oidc-provider.d.ts,
+  provider tipado como any.
+- Rotacion de claves: anadir la nueva al principio del array de OIDC_JWKS y
+  conservar la anterior hasta que caduquen los tokens firmados con ella.
+- Nada esta commiteado.

@@ -5,6 +5,6 @@ import { Promotion } from '../entities/Promotion';
 
 export class PromotionSeeder extends Seeder {
   async run(em: EntityManager): Promise<void> {
-    await em.findAll(Promotion);
+    await em.findAll(Promotion, { filters: false });
   }
 }
