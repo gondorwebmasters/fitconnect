@@ -64,13 +64,19 @@ export class UserService extends BaseService {
     if (!currentUser) throw new UnauthorizedError();
 
     const pagination = { limit: 50, offset: page * 50 };
-    const where = await this.buildUserFilter(
+    const baseWhere = await this.buildUserFilter(
       query,
       roleFilter,
       stateFilter,
       currentUser,
       planFilter
     );
+    // Excluir al usuario actual en la consulta, no después: si se filtra tras
+    // paginar, la página llega con 49 y los clientes (que piden la siguiente
+    // solo si llegan 50) cortan la paginación.
+    const where: FilterQuery<User> = filterMe
+      ? { $and: [baseWhere, { id: { $ne: currentUser.id } }] }
+      : baseWhere;
     const userRepo = this.em.getRepository(User);
     const isPendingSearch = stateFilter === 'pending';
 
@@ -83,12 +89,8 @@ export class UserService extends BaseService {
             })
           : await userRepo.findAll(pagination);
 
-      const filteredUsers = filterMe
-        ? users.filter(user => user.id !== currentUser.id)
-        : users;
-
       return createServiceResponse(200, 'Users found', true, {
-        users: filteredUsers,
+        users,
       });
     } catch (e: any) {
       throw new InternalServerError(`Error fetching users: ${e.message}`);
