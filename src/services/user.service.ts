@@ -1,4 +1,4 @@
-import { EntityManager, FilterQuery } from '@mikro-orm/core';
+import { EntityManager, FilterQuery, QueryOrder } from '@mikro-orm/core';
 import { SqlEntityManager } from '@mikro-orm/postgresql';
 import moment from 'moment';
 
@@ -17,7 +17,10 @@ import {
   NotFoundError,
   UnauthorizedError,
 } from '../utils/errors.util';
-import { createPictureUrl, getPresignedUrl, } from '../utils/presigned-urls.util';
+import {
+  createPictureUrl,
+  getPresignedUrl,
+} from '../utils/presigned-urls.util';
 import { updateUserSchema } from '../validation/schemas';
 
 import { AuthService } from './auth.service';
@@ -63,14 +66,30 @@ export class UserService extends BaseService {
   ): Promise<ServiceResponse> {
     if (!currentUser) throw new UnauthorizedError();
 
-    const pagination = { limit: 50, offset: page * 50 };
-    const where = await this.buildUserFilter(
+    // Orden total (id desempata) para que offset/limit no repita ni salte
+    // usuarios entre páginas.
+    const pagination = {
+      limit: 50,
+      offset: page * 50,
+      orderBy: {
+        name: QueryOrder.ASC,
+        surname: QueryOrder.ASC,
+        id: QueryOrder.ASC,
+      },
+    };
+    const baseWhere = await this.buildUserFilter(
       query,
       roleFilter,
       stateFilter,
       currentUser,
       planFilter
     );
+    // Excluir al usuario actual en la consulta, no después: si se filtra tras
+    // paginar, la página llega con 49 y los clientes (que piden la siguiente
+    // solo si llegan 50) cortan la paginación.
+    const where: FilterQuery<User> = filterMe
+      ? { $and: [baseWhere, { id: { $ne: currentUser.id } }] }
+      : baseWhere;
     const userRepo = this.em.getRepository(User);
     const isPendingSearch = stateFilter === 'pending';
 
@@ -83,12 +102,8 @@ export class UserService extends BaseService {
             })
           : await userRepo.findAll(pagination);
 
-      const filteredUsers = filterMe
-        ? users.filter(user => user.id !== currentUser.id)
-        : users;
-
       return createServiceResponse(200, 'Users found', true, {
-        users: filteredUsers,
+        users,
       });
     } catch (e: any) {
       throw new InternalServerError(`Error fetching users: ${e.message}`);
@@ -257,7 +272,8 @@ export class UserService extends BaseService {
       { nickname },
       { filters: false }
     );
-    if (existingByNickname) throw new BadRequestError('Nickname already exists');
+    if (existingByNickname)
+      throw new BadRequestError('Nickname already exists');
 
     let newUser: User = this.em.create(User, userData);
 
@@ -353,7 +369,8 @@ export class UserService extends BaseService {
       { nickname },
       { filters: false }
     );
-    if (existingByNickname) throw new BadRequestError('Nickname already exists');
+    if (existingByNickname)
+      throw new BadRequestError('Nickname already exists');
 
     const newUser = this.em.create(User, {
       email,
