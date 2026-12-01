@@ -1,4 +1,4 @@
-import { EntityManager, FilterQuery } from '@mikro-orm/core';
+import { EntityManager, FilterQuery, QueryOrder } from '@mikro-orm/core';
 import { SqlEntityManager } from '@mikro-orm/postgresql';
 import moment from 'moment';
 
@@ -17,7 +17,10 @@ import {
   NotFoundError,
   UnauthorizedError,
 } from '../utils/errors.util';
-import { createPictureUrl, getPresignedUrl, } from '../utils/presigned-urls.util';
+import {
+  createPictureUrl,
+  getPresignedUrl,
+} from '../utils/presigned-urls.util';
 import { updateUserSchema } from '../validation/schemas';
 
 import { AuthService } from './auth.service';
@@ -63,7 +66,17 @@ export class UserService extends BaseService {
   ): Promise<ServiceResponse> {
     if (!currentUser) throw new UnauthorizedError();
 
-    const pagination = { limit: 50, offset: page * 50 };
+    // Orden total (id desempata) para que offset/limit no repita ni salte
+    // usuarios entre páginas.
+    const pagination = {
+      limit: 50,
+      offset: page * 50,
+      orderBy: {
+        name: QueryOrder.ASC,
+        surname: QueryOrder.ASC,
+        id: QueryOrder.ASC,
+      },
+    };
     const baseWhere = await this.buildUserFilter(
       query,
       roleFilter,
@@ -259,7 +272,8 @@ export class UserService extends BaseService {
       { nickname },
       { filters: false }
     );
-    if (existingByNickname) throw new BadRequestError('Nickname already exists');
+    if (existingByNickname)
+      throw new BadRequestError('Nickname already exists');
 
     let newUser: User = this.em.create(User, userData);
 
@@ -355,7 +369,8 @@ export class UserService extends BaseService {
       { nickname },
       { filters: false }
     );
-    if (existingByNickname) throw new BadRequestError('Nickname already exists');
+    if (existingByNickname)
+      throw new BadRequestError('Nickname already exists');
 
     const newUser = this.em.create(User, {
       email,
