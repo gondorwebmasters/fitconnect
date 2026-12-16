@@ -39,6 +39,19 @@ export function buildExpoPushMessage(
   return message;
 }
 
+const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
+/** Máximo de mensajes que Expo acepta en una sola petición. */
+export const EXPO_BATCH_SIZE = 100;
+/** Peticiones simultáneas a Expo (Expo limita a ~600 notificaciones/s). */
+const EXPO_CONCURRENCY = 4;
+const EXPO_MAX_RETRIES = 2;
+
+const EXPO_HEADERS = {
+  Accept: 'application/json',
+  'Accept-encoding': 'gzip, deflate',
+  'Content-Type': 'application/json',
+};
+
 export async function sendPushNotification(
   token: string,
   title: string,
@@ -47,15 +60,114 @@ export async function sendPushNotification(
 ) {
   const message = buildExpoPushMessage(token, title, body, data);
 
-  const response = await fetch('https://exp.host/--/api/v2/push/send', {
+  const response = await fetch(EXPO_PUSH_URL, {
     method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      'Accept-encoding': 'gzip, deflate',
-      'Content-Type': 'application/json',
-    },
+    headers: EXPO_HEADERS,
     body: JSON.stringify(message),
   });
 
   return response.json();
+}
+
+export interface PushBatchResult {
+  sent: number;
+  failed: number;
+  /** Tokens que Expo marca como `DeviceNotRegistered`: hay que borrarlos. */
+  invalidTokens: string[];
+}
+
+const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+/** Envía un lote (≤100) a Expo; reintenta ante 429/5xx. */
+async function postBatch(
+  messages: Record<string, any>[]
+): Promise<PushBatchResult> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const response = await fetch(EXPO_PUSH_URL, {
+        method: 'POST',
+        headers: EXPO_HEADERS,
+        body: JSON.stringify(messages),
+      });
+
+      const retryable = response.status === 429 || response.status >= 500;
+      if (retryable && attempt < EXPO_MAX_RETRIES) {
+        await wait(1000 * 2 ** attempt);
+        continue;
+      }
+      if (!response.ok) {
+        const text = await response.text();
+        console.error(
+          `[push] Expo respondió ${response.status} a un lote de ${messages.length}: ${text.slice(0, 300)}`
+        );
+        return { sent: 0, failed: messages.length, invalidTokens: [] };
+      }
+
+      const json: any = await response.json();
+      const tickets: any[] = Array.isArray(json?.data) ? json.data : [];
+      const result: PushBatchResult = { sent: 0, failed: 0, invalidTokens: [] };
+
+      messages.forEach((message, i) => {
+        const ticket = tickets[i];
+        if (ticket?.status === 'ok') {
+          result.sent++;
+          return;
+        }
+        result.failed++;
+        if (ticket?.details?.error === 'DeviceNotRegistered') {
+          result.invalidTokens.push(message.to);
+        } else {
+          console.error(
+            `[push] Falló el envío a ${message.to}: ${ticket?.message ?? 'sin ticket'}`
+          );
+        }
+      });
+      return result;
+    } catch (error: any) {
+      if (attempt < EXPO_MAX_RETRIES) {
+        await wait(1000 * 2 ** attempt);
+        continue;
+      }
+      console.error(`[push] Error de red con Expo: ${error?.message}`);
+      return { sent: 0, failed: messages.length, invalidTokens: [] };
+    }
+  }
+}
+
+/**
+ * Envía el mismo mensaje a muchos tokens usando la API por lotes de Expo
+ * (100 mensajes por petición, varias peticiones en paralelo). Nunca lanza:
+ * devuelve el recuento y los tokens que ya no son válidos.
+ */
+export async function sendPushNotifications(
+  tokens: string[],
+  title: string,
+  body: string,
+  data?: PushNotificationData
+): Promise<PushBatchResult> {
+  const unique = [...new Set(tokens.filter(Boolean))];
+  const batches: Record<string, any>[][] = [];
+  for (let i = 0; i < unique.length; i += EXPO_BATCH_SIZE) {
+    batches.push(
+      unique
+        .slice(i, i + EXPO_BATCH_SIZE)
+        .map(token => buildExpoPushMessage(token, title, body, data))
+    );
+  }
+
+  const total: PushBatchResult = { sent: 0, failed: 0, invalidTokens: [] };
+  let next = 0;
+  const worker = async () => {
+    while (next < batches.length) {
+      const batch = batches[next++];
+      const result = await postBatch(batch);
+      total.sent += result.sent;
+      total.failed += result.failed;
+      total.invalidTokens.push(...result.invalidTokens);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(EXPO_CONCURRENCY, batches.length) }, worker)
+  );
+  return total;
 }

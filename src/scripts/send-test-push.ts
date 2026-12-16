@@ -14,6 +14,7 @@ async function runSendPush() {
   const body =
     'Este es un mensaje de prueba enviado desde el script de notificaciones.';
   const data = {
+    type: 'test',
     test: true,
     sentAt: new Date().toISOString(),
     purpose: 'manual_trigger_test',
