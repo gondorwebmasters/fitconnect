@@ -9,15 +9,27 @@ import {
 } from '../types/common.type';
 import { NotificationType } from '../types/enums';
 import {
+  BadRequestError,
   createServiceResponse,
   InternalServerError,
   NotFoundError,
   UnauthorizedError,
 } from '../utils/errors.util';
-import { sendPushNotification } from '../utils/notification.util';
 
 import { BaseService } from './base.service';
 import { NotificationService } from './notification.service';
+
+/**
+ * Límites de una notificación. El título va a `varchar(255)` y el mensaje a
+ * `text`; estos topes son los de producto (el aviso del móvil recorta mucho
+ * antes) y dejan margen bajo los 4 KB de payload de Expo.
+ * Se cuentan caracteres visibles, no unidades UTF-16: un emoji cuenta 1.
+ */
+export const NOTIFICATION_LIMITS = { title: 80, body: 1000 } as const;
+
+const visibleLength = (text: string): number =>
+  [...new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text)]
+    .length;
 
 export class PushTokenService extends BaseService {
   constructor(em: EntityManager) {
@@ -83,22 +95,71 @@ export class PushTokenService extends BaseService {
       throw new UnauthorizedError();
     }
 
+    title = title?.trim() ?? '';
+    body = body?.trim() ?? '';
+    if (!title || !body) {
+      throw new BadRequestError('Title and message are required');
+    }
+    if (visibleLength(title) > NOTIFICATION_LIMITS.title) {
+      throw new BadRequestError(
+        `Title must be at most ${NOTIFICATION_LIMITS.title} characters`
+      );
+    }
+    if (visibleLength(body) > NOTIFICATION_LIMITS.body) {
+      throw new BadRequestError(
+        `Message must be at most ${NOTIFICATION_LIMITS.body} characters`
+      );
+    }
+
     const notificationService = new NotificationService(this.em);
     const data: PushNotificationData = {
       type: type || NotificationType.INFO,
       ...(categoryIdentifier ? { categoryIdentifier } : {}),
     };
 
+    const companyId = currentUser.activeCompanyId ?? null;
+    // Envíos masivos: se responde en cuanto las notificaciones están
+    // guardadas y los push salen en segundo plano. Esperar a Expo dentro de
+    // la petición hacía que el backoffice cortara por timeout.
+    const options = { background: true };
+
     if (userIds && userIds.length > 0) {
-      // Envío dirigido a una selección de usuarios (broadcast admin) — el
-      // método ya existía en el servicio pero no estaba expuesto por GraphQL.
-      await notificationService.sendToUsers(userIds, title, body, data);
-    } else if (forAll) {
-      await notificationService.sendToAllActiveUsers(title, body, data);
-    } else {
-      await notificationService.sendToUser(currentUser.id, title, body, data);
+      const uniqueIds = [...new Set(userIds)];
+      const delivered = await notificationService.sendToUsers(
+        uniqueIds,
+        title,
+        body,
+        data,
+        companyId,
+        options
+      );
+      const skipped = uniqueIds.length - delivered;
+      return createServiceResponse(
+        201,
+        skipped > 0
+          ? `The message has been sent to ${delivered} users (${skipped} not found in this company)`
+          : `The message has been sent to ${delivered} users`,
+        true
+      );
     }
 
+    if (forAll) {
+      const delivered = await notificationService.sendToAllActiveUsers(
+        title,
+        body,
+        data,
+        undefined,
+        companyId,
+        options
+      );
+      return createServiceResponse(
+        201,
+        `The message has been sent to ${delivered} users`,
+        true
+      );
+    }
+
+    await notificationService.sendToUser(currentUser.id, title, body, data);
     return createServiceResponse(201, 'The message has been sent', true);
   }
 
@@ -126,34 +187,5 @@ export class PushTokenService extends BaseService {
     await this.em.flush();
 
     return createServiceResponse(200, 'Push token removed successfully', true);
-  }
-
-  // ============= MÉTODOS PRIVADOS =============
-
-  /**
-   * Enviar notificaciones a múltiples tokens
-   */
-  private async sendNotifications(
-    tokens: PushToken[],
-    title: string,
-    body: string
-  ): Promise<{ sent: number; failed: number }> {
-    let sent = 0;
-    let failed = 0;
-
-    for (const token of tokens) {
-      try {
-        await sendPushNotification(token.token, title, body);
-        sent++;
-      } catch (error) {
-        console.error(
-          `Failed to send notification to token ${token.token}:`,
-          error
-        );
-        failed++;
-      }
-    }
-
-    return { sent, failed };
   }
 }
