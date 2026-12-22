@@ -13,6 +13,7 @@ type Query {
     # ── Message ───────────────────────────────────────────────────────
     getConversation(otherUserId: ID, page: Int, limit: Int, isForumMessage: Boolean): MessageResponse!
     getNotifications(limit: Int, page: Int): NotificationResponse!
+    getNotification(id: ID!): NotificationResponse!
 
     # ── Schedule ──────────────────────────────────────────────────────
     getSchedules(scheduleId: ID, schedulesIds: [ID]): ScheduleResponse!

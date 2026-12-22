@@ -134,24 +134,34 @@ async function postBatch(
   }
 }
 
+/** Datos que varían por destinatario (p. ej. el id de SU notificación guardada). */
+export type PushDataByToken = Map<string, Record<string, unknown>>;
+
 /**
  * Envía el mismo mensaje a muchos tokens usando la API por lotes de Expo
  * (100 mensajes por petición, varias peticiones en paralelo). Nunca lanza:
  * devuelve el recuento y los tokens que ya no son válidos.
+ * `dataByToken` añade a `data` los campos propios de cada token.
  */
 export async function sendPushNotifications(
   tokens: string[],
   title: string,
   body: string,
-  data?: PushNotificationData
+  data?: PushNotificationData,
+  dataByToken?: PushDataByToken
 ): Promise<PushBatchResult> {
+  const dataFor = (token: string): PushNotificationData | undefined => {
+    const extra = dataByToken?.get(token);
+    if (!extra) return data;
+    return { type: 'info', ...data, ...extra } as PushNotificationData;
+  };
   const unique = [...new Set(tokens.filter(Boolean))];
   const batches: Record<string, any>[][] = [];
   for (let i = 0; i < unique.length; i += EXPO_BATCH_SIZE) {
     batches.push(
       unique
         .slice(i, i + EXPO_BATCH_SIZE)
-        .map(token => buildExpoPushMessage(token, title, body, data))
+        .map(token => buildExpoPushMessage(token, title, body, dataFor(token)))
     );
   }
 
