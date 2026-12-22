@@ -5,7 +5,10 @@ import { PushToken } from '../entities/PushToken';
 import { User } from '../entities/User';
 import { PushNotificationData } from '../types/common.type';
 import { NotificationType } from '../types/enums';
-import { sendPushNotifications } from '../utils/notification.util';
+import {
+  PushDataByToken,
+  sendPushNotifications,
+} from '../utils/notification.util';
 
 import { BaseService } from './base.service';
 
@@ -86,7 +89,10 @@ export class NotificationService extends BaseService {
     // Send push notification if user has tokens
     if (user.pushTokens && user.pushTokens.length > 0) {
       const tokens = user.pushTokens.getItems().map(t => t.token);
-      await this.sendToTokens(tokens, title, body, data);
+      const dataByToken: PushDataByToken = new Map(
+        tokens.map(token => [token, { notificationId: notification.id }])
+      );
+      await this.sendToTokens(tokens, title, body, data, dataByToken);
     }
   }
 
@@ -129,7 +135,8 @@ export class NotificationService extends BaseService {
       }
     }
 
-    // Persist to database
+    // Persist to database (one row per user: its id travels in that user's push)
+    const notificationIdByUser = new Map<string, string>();
     for (const user of users) {
       const notification = this.em.create(Notification, {
         user: user.id,
@@ -141,11 +148,19 @@ export class NotificationService extends BaseService {
         read: false,
       });
       this.em.persist(notification);
+      notificationIdByUser.set(user.id, notification.id);
     }
     await this.em.flush();
 
     // Send push notifications
-    await this.dispatchPush(users, title, body, data, options);
+    await this.dispatchPush(
+      users,
+      title,
+      body,
+      data,
+      options,
+      notificationIdByUser
+    );
     return users.length;
   }
 
@@ -200,7 +215,8 @@ export class NotificationService extends BaseService {
       }
     }
 
-    // Persist to database
+    // Persist to database (one row per user: its id travels in that user's push)
+    const notificationIdByUser = new Map<string, string>();
     for (const user of users) {
       const notification = this.em.create(Notification, {
         user: user.id,
@@ -212,11 +228,19 @@ export class NotificationService extends BaseService {
         read: false,
       });
       this.em.persist(notification);
+      notificationIdByUser.set(user.id, notification.id);
     }
     await this.em.flush();
 
     // Send push notifications
-    await this.dispatchPush(users, title, body, data, options);
+    await this.dispatchPush(
+      users,
+      title,
+      body,
+      data,
+      options,
+      notificationIdByUser
+    );
     return users.length;
   }
 
@@ -265,6 +289,26 @@ export class NotificationService extends BaseService {
   /**
    * Mark a notification as read
    */
+  /**
+   * Returns one notification of the user (ownership enforced by the filter), with its company.
+   */
+  public async getUserNotification(
+    notificationId: string,
+    userId: string
+  ): Promise<Notification> {
+    const notification = await this.em.findOne(
+      Notification,
+      { id: notificationId, user: userId },
+      { populate: ['company', 'user'] }
+    );
+
+    if (!notification) {
+      throw new Error('Notification not found');
+    }
+
+    return notification;
+  }
+
   public async markAsRead(
     notificationId: string,
     userId: string
@@ -323,14 +367,20 @@ export class NotificationService extends BaseService {
     title: string,
     body: string,
     data: PushNotificationData | undefined,
-    options: BulkSendOptions
+    options: BulkSendOptions,
+    notificationIdByUser?: Map<string, string>
   ): Promise<void> {
-    const tokens = users.flatMap(user =>
-      user.pushTokens?.isInitialized()
-        ? user.pushTokens.getItems().map(t => t.token)
-        : []
-    );
-    const sending = this.sendToTokens(tokens, title, body, data);
+    const tokens: string[] = [];
+    const dataByToken: PushDataByToken = new Map();
+    for (const user of users) {
+      if (!user.pushTokens?.isInitialized()) continue;
+      const notificationId = notificationIdByUser?.get(user.id);
+      for (const { token } of user.pushTokens.getItems()) {
+        tokens.push(token);
+        if (notificationId) dataByToken.set(token, { notificationId });
+      }
+    }
+    const sending = this.sendToTokens(tokens, title, body, data, dataByToken);
 
     if (options.background) {
       sending.catch(error =>
@@ -349,11 +399,18 @@ export class NotificationService extends BaseService {
     tokens: string[],
     title: string,
     body: string,
-    data?: PushNotificationData
+    data?: PushNotificationData,
+    dataByToken?: PushDataByToken
   ): Promise<void> {
     if (tokens.length === 0) return;
 
-    const result = await sendPushNotifications(tokens, title, body, data);
+    const result = await sendPushNotifications(
+      tokens,
+      title,
+      body,
+      data,
+      dataByToken
+    );
     if (result.failed > 0) {
       console.warn(
         `[NotificationService] Push: ${result.sent} enviados, ${result.failed} fallidos (${result.invalidTokens.length} tokens inválidos)`
