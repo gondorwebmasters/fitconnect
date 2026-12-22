@@ -37,6 +37,30 @@ describe('sendPushNotifications', () => {
     expect(result).toEqual({ sent: 250, failed: 0, invalidTokens: [] });
   });
 
+  it('añade a cada token sus datos propios (notificationId)', async () => {
+    mockedFetch.mockImplementation(async (_url: string, init: any) => {
+      const messages = JSON.parse(init.body);
+      return okResponse(messages.map(() => ({ status: 'ok' })));
+    });
+
+    await sendPushNotifications(
+      ['a', 'b', 'c'],
+      't',
+      'b',
+      { type: 'info', link: '/x' },
+      new Map([
+        ['a', { notificationId: 'n-a' }],
+        ['b', { notificationId: 'n-b' }],
+      ])
+    );
+
+    const sent = JSON.parse(mockedFetch.mock.calls[0][1].body);
+    const byToken = Object.fromEntries(sent.map((m: any) => [m.to, m.data]));
+    expect(byToken.a).toEqual({ type: 'info', link: '/x', notificationId: 'n-a' });
+    expect(byToken.b).toEqual({ type: 'info', link: '/x', notificationId: 'n-b' });
+    expect(byToken.c).toEqual({ type: 'info', link: '/x' });
+  });
+
   it('devuelve los tokens DeviceNotRegistered', async () => {
     mockedFetch.mockResolvedValue(
       okResponse([

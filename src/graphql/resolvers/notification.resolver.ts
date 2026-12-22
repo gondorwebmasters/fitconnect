@@ -38,6 +38,34 @@ const getNotifications = async (_: any, args: any, context: ContextProps) => {
   }
 };
 
+const getNotification = async (_: any, args: any, context: ContextProps) => {
+  try {
+    const { em, currentUser } = context;
+    if (!currentUser) {
+      return {
+        code: '401',
+        success: false,
+        message: 'Unauthorized',
+      };
+    }
+
+    const notificationService = new NotificationService(em);
+    const notification = await notificationService.getUserNotification(
+      args.id,
+      currentUser.id
+    );
+
+    return {
+      code: '200',
+      success: true,
+      message: 'Notification fetched successfully',
+      notification,
+    };
+  } catch (error: any) {
+    return handleError(error);
+  }
+};
+
 // ===== MUTATION RESOLVERS =====
 
 const markNotificationAsRead = async (
@@ -106,6 +134,7 @@ const markAllNotificationsAsRead = async (
 export const notificationResolvers: IResolvers = {
   Query: {
     getNotifications,
+    getNotification,
   },
   Mutation: {
     markNotificationAsRead,
