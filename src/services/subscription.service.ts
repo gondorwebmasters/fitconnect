@@ -1,5 +1,4 @@
 import { EntityManager, LockMode, QueryOrder } from '@mikro-orm/core';
-import moment from 'moment';
 
 import { Company } from '../entities/Company';
 import { Customer } from '../entities/Customer';
@@ -17,6 +16,10 @@ import {
   EmailConfig,
   ServiceResponse,
 } from '../types/common.type';
+import {
+  inBusinessZone,
+  startOfBusinessDay,
+} from '../utils/business-time.util';
 import {
   BadRequestError,
   ConflictError,
@@ -276,9 +279,7 @@ export class SubscriptionService extends BaseService {
     input: CreateSubscriptionInput
   ): Promise<Assignment> {
     const now = new Date();
-    const requested = moment(input.startDate ?? now)
-      .startOf('day')
-      .toDate();
+    const requested = startOfBusinessDay(input.startDate ?? now);
     const { all, last, future } = await this.findSubscriptionsToPlan(
       user,
       plan,
@@ -392,7 +393,7 @@ export class SubscriptionService extends BaseService {
         last,
         'cancel_scheduled',
         'system',
-        `Scheduled to cancel at period end due to future subscription starting on ${moment(start).format('YYYY-MM-DD')}`
+        `Scheduled to cancel at period end due to future subscription starting on ${inBusinessZone(start).format('YYYY-MM-DD')}`
       );
     }
     await this.em.flush();
@@ -1887,7 +1888,7 @@ export class SubscriptionService extends BaseService {
    */
   public async processBillingCycle(): Promise<void> {
     console.log('[CRON] processBillingCycle — start');
-    const now = moment().toDate();
+    const now = new Date();
 
     const endedSubscriptions = await this.em.find(
       Subscription,
@@ -1962,7 +1963,7 @@ export class SubscriptionService extends BaseService {
    * Notifica a los usuarios cuya suscripción vence mañana.
    */
   public async notifyExpiringSubscriptions(): Promise<number> {
-    const tomorrow = moment().add(1, 'days');
+    const tomorrow = inBusinessZone().add(1, 'days');
     const from = tomorrow.clone().startOf('day').toDate();
     const to = tomorrow.clone().endOf('day').toDate();
 
@@ -2124,8 +2125,8 @@ export class SubscriptionService extends BaseService {
               'backdated_cash',
               'system',
               `Backdated (cash/manual) subscription created. ` +
-                `Backdated start ${moment(backdatedStart).format('YYYY-MM-DD')}, ` +
-                `period ends ${moment(periodEnd).format('YYYY-MM-DD')}.`
+                `Backdated start ${inBusinessZone(backdatedStart).format('YYYY-MM-DD')}, ` +
+                `period ends ${inBusinessZone(periodEnd).format('YYYY-MM-DD')}.`
             ),
           ],
         },
@@ -2478,7 +2479,7 @@ export class SubscriptionService extends BaseService {
   // ═══════════════════════════════════════════
 
   private async attemptCharge(subscription: Subscription): Promise<void> {
-    const now = moment().startOf('day').toDate();
+    const now = startOfBusinessDay();
 
     if (isExternalPlan(subscription.plan)) {
       subscription.status = SubscriptionStatus.ACTIVE;
@@ -2490,7 +2491,7 @@ export class SubscriptionService extends BaseService {
       // backdating ni siquiera invoca attemptCharge.
       const startsToday =
         !subscription.currentPeriodStart ||
-        moment(subscription.currentPeriodStart).isSame(now);
+        inBusinessZone(subscription.currentPeriodStart).isSame(now);
       if (startsToday) {
         await this.periods.startPeriod(subscription, now);
       }
@@ -2755,7 +2756,7 @@ export class SubscriptionService extends BaseService {
       throw new BadRequestError(BAD_REQUEST_ERRORS.TRIAL_PERIOD_NEGATIVE);
     }
     if (input.startDate) {
-      const start = moment(input.startDate);
+      const start = inBusinessZone(input.startDate);
       if (!start.isValid()) {
         throw new BadRequestError(BAD_REQUEST_ERRORS.INVALID_START_DATE);
       }
@@ -2792,8 +2793,8 @@ export class SubscriptionService extends BaseService {
   ): void {
     if (!startDate) return;
 
-    const start = moment(startDate);
-    const today = moment();
+    const start = inBusinessZone(startDate);
+    const today = inBusinessZone();
 
     if (!isExternalPlan(plan)) {
       if (!start.isSame(today, 'day')) {
@@ -2807,10 +2808,10 @@ export class SubscriptionService extends BaseService {
     // Plan gratuito con inicio en el pasado: solo si aún queda período vivo.
     if (start.isBefore(today, 'day')) {
       const periodEnd = this.periods.calculatePeriodEnd(
-        moment(startDate).startOf('day').toDate(),
+        startOfBusinessDay(startDate),
         plan
       );
-      if (!moment(periodEnd).isAfter(today, 'day')) {
+      if (!inBusinessZone(periodEnd).isAfter(today, 'day')) {
         throw new BadRequestError(
           BAD_REQUEST_ERRORS.BACKDATED_PERIOD_ALREADY_ELAPSED
         );
@@ -2820,7 +2821,7 @@ export class SubscriptionService extends BaseService {
 
   /** ¿Empieza antes de hoy? */
   private isBackdated(start: Date): boolean {
-    return moment(start).isBefore(moment(), 'day');
+    return inBusinessZone(start).isBefore(inBusinessZone(), 'day');
   }
 
   private async getUserOrFail(userId: string): Promise<User> {
@@ -2990,7 +2991,7 @@ export class SubscriptionService extends BaseService {
       to: user.email!,
       subject: 'Tu suscripción está a punto de vencer',
       html: sendSubscriptionExpiryWarning(
-        expiryDate ?? moment().format('YYYY-MM-DD')
+        expiryDate ?? inBusinessZone().format('YYYY-MM-DD')
       ),
     };
 
@@ -3061,7 +3062,7 @@ export class SubscriptionService extends BaseService {
 
   /** Un día para mostrarlo, en la zona horaria de los gimnasios. */
   private formatDay(date: Date): string {
-    return moment(date).format('DD/MM/YYYY');
+    return inBusinessZone(date).format('DD/MM/YYYY');
   }
 
   private async notifyPaymentFailed(subscription: Subscription): Promise<void> {

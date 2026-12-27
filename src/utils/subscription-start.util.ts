@@ -1,11 +1,10 @@
-import moment from 'moment';
-
 import {
   Subscription,
   SubscriptionClosingReason,
   SubscriptionStatus,
 } from '../entities/Subscription';
 
+import { inBusinessZone } from './business-time.util';
 import { isExternalPlan } from './plan.util';
 
 /**
@@ -107,7 +106,8 @@ export function mayTrimAt(
   now: Date
 ): boolean {
   return (
-    isExternalPlan(current.plan) && !moment(requested).isBefore(now, 'day')
+    isExternalPlan(current.plan) &&
+    !inBusinessZone(requested).isBefore(now, 'day')
   );
 }
 
@@ -116,7 +116,7 @@ export function leavesCurrentPeriod(
   end: Date,
   { currentPeriodStart: start }: Subscription
 ): boolean {
-  return !start || moment(end).isAfter(start, 'day');
+  return !start || inBusinessZone(end).isAfter(start, 'day');
 }
 
 /**
@@ -145,8 +145,8 @@ export function classifyStart(
   }
   if (!live && !isLapsed(last, now)) return startsOnItsOwn;
 
-  if (moment(requested).isAfter(lastEnd, 'day')) return startsOnItsOwn;
-  if (moment(requested).isBefore(lastEnd, 'day')) {
+  if (inBusinessZone(requested).isAfter(lastEnd, 'day')) return startsOnItsOwn;
+  if (inBusinessZone(requested).isBefore(lastEnd, 'day')) {
     return { kind: live ? 'overlap' : 'rewrites', subscription: last };
   }
   return isRenewable(last)

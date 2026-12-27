@@ -1,3 +1,8 @@
+// Los tests escriben las fechas en la hora local: tiene que ser la de los
+// gimnasios (APP_TIME_ZONE) en cualquier máquina. Que el código no dependa de la
+// zona del servidor lo comprueban los specs con `jest.environment.utc.js`.
+process.env.TZ = 'Europe/Madrid';
+
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',

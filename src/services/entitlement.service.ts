@@ -7,6 +7,7 @@ import {
   SubscriptionAccessState,
   SubscriptionStatus,
 } from '../entities/Subscription';
+import { inBusinessZone } from '../utils/business-time.util';
 
 import { BaseService } from './base.service';
 import { accessEndOf } from './subscription-period.service';
@@ -339,10 +340,10 @@ export function aggregateSubscriptionState(
 
 /**
  * El primer instante en que empieza una **Suscripción Futura**: mañana a las
- * 00:00. La granularidad es el día — empezar más tarde hoy cuenta como empezada.
+ * 00:00 en los gimnasios. La granularidad es el día — empezar más tarde hoy cuenta como empezada.
  */
 function futureStartFloor(now: Date = moment().toDate()): Date {
-  return moment(now).startOf('day').add(1, 'day').toDate();
+  return inBusinessZone(now).startOf('day').add(1, 'day').toDate();
 }
 
 /**

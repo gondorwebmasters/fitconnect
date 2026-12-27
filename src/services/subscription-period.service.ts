@@ -1,5 +1,4 @@
 import { RequiredEntityData } from '@mikro-orm/core';
-import moment from 'moment';
 
 import { Invoice } from '../entities/Invoice';
 import { Plan, PlanInterval } from '../entities/Plan';
@@ -8,6 +7,7 @@ import {
   SubscriptionPeriod,
   SubscriptionPeriodOrigin,
 } from '../entities/SubscriptionPeriod';
+import { inBusinessZone } from '../utils/business-time.util';
 import { isExternalPlan } from '../utils/plan.util';
 
 import { BaseService } from './base.service';
@@ -125,7 +125,10 @@ export class SubscriptionPeriodService extends BaseService {
     this.em.persist(subscription);
 
     if (!this.awaitsPayment(subscription)) {
-      const isBackdated = moment(start).isBefore(moment(), 'day');
+      const isBackdated = inBusinessZone(start).isBefore(
+        inBusinessZone(),
+        'day'
+      );
       this.createPeriod(
         subscription,
         isBackdated
@@ -362,8 +365,8 @@ export class SubscriptionPeriodService extends BaseService {
     const period = await this.findCurrentPeriod(subscription);
 
     if (subscription.trialStart && subscription.trialEnd) {
-      const trialDays = moment(subscription.trialEnd).diff(
-        moment(subscription.trialStart),
+      const trialDays = inBusinessZone(subscription.trialEnd).diff(
+        inBusinessZone(subscription.trialStart),
         'days'
       );
       subscription.trialStart = start;
@@ -556,7 +559,7 @@ export class SubscriptionPeriodService extends BaseService {
     const periods = await this.findPeriods(subscription);
 
     const sameDay = periods.find(p =>
-      moment(p.periodStart).isSame(start, 'day')
+      inBusinessZone(p.periodStart).isSame(start, 'day')
     );
     if (sameDay) {
       this.copyDates(subscription, sameDay);
