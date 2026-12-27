@@ -37,7 +37,12 @@ The access rules are written over the set, not over "the" subscription:
 **Reported Subscription (Suscripción reportada)**:
 The single subscription that the **deprecated** singular fields resolve to when the **Entitlement** holds more than one: `subscription.planName`/`status`/`endDate`/`cancelAtPeriodEnd`/`remainingCredits`/`creditsTotal` on the auth payload, and the `subscription` field of `getActiveSubscription`. The **unlimited** live subscription wins (`creditsTotal === null`); on a tie, or when none is unlimited, the one whose period ends furthest away; and on a full tie, the lowest `id` — that last level is not a business rule, only what stops the order the set arrives in from deciding. It is a degraded view kept for apps that predate the plural, and nothing should decide anything from it — a global `remainingCredits` is meaningless once a member holds two **Session Packs**. The rule exists for **stability**: buying a Session Pack must not change what an older app displays. `hasActive` and **Subscription State** are *not* deprecated: they are aggregates over the whole set, not a pick from it.
 
-**Subscription** keeps its original meaning throughout: one row, one plan, one period, its own credits and its own billing. Rationale for the multiplicity and for rejecting a plan taxonomy: [ADR 0006](./docs/adr/0006-multiple-concurrent-subscriptions.md).
+A **Subscription** is one row with one plan, its own credits and its own billing, and as many **Subscription Periods** as it has been granted: `currentPeriodStart`/`currentPeriodEnd` describe the one in progress. Rationale for the multiplicity and for rejecting a plan taxonomy: [ADR 0006](./docs/adr/0006-multiple-concurrent-subscriptions.md).
+
+**Subscription Period (Periodo)**:
+One stretch of access granted to a subscription, with its start, end and origin, plus the invoice that paid it or, on an **External Plan**, the **Reference Price** at that moment. `periodCount` counts the ones that have started. They are contiguous unless the subscription lapsed in between. Dates are calendar days in the gyms' time zone (`APP_TIME_ZONE`), whatever the server's: every calculation goes through `business-time.util`.
+
+Pausing and resuming an **External Plan** stays in the same period: the access is a full one counted from the day it is resumed (`currentPeriodStart` moves to it), but the period keeps its own start and only gets a new end. So the current period is the one that **contains** `currentPeriodStart`, not necessarily one that starts there. On a platform-charged plan, resuming opens another period.
 
 **Future Subscription (Suscripción Futura)**:
 A subscription created from scratch with a start date (startDate) set in the future. It is saved in the database as ACTIVE or TRIALING, but the user cannot access its permissions until the start date is reached, due to current period validation filters.
@@ -52,14 +57,19 @@ Assigning an **External Plan** the member already has, or had, starting exactly 
 - **After X** → another subscription, with a gap.
 - **Before X** → refused: `USER_ALREADY_ACTIVE_IN_PLAN` while live, unless a **Trim** is confirmed; `START_BEFORE_LAST_PERIOD_END` once **Lapsed**. A subscription whose period is over is Lapsed even if the CRON has not closed it yet.
 
-Never renewed: a **Session Pack** (at X it is another subscription) and one ended by **Radical Cancellation** (coming back is always another subscription). The resulting period must end after today. At most one thing is scheduled ahead per plan, a period or a **Future Subscription**. Assigning another date **replaces** it, in either direction: the date is judged as if nothing were scheduled (X is the original end when the current period was **trimmed**), and a refused request leaves everything as it was. Until it starts, an administrator can annul a scheduled period with `annulScheduledPeriod` (a Future Subscription, with `radicalCancelSubscription`); both ways a trimmed period recovers its original end, also when it is a **Session Pack** trimmed by another subscription. An annulled period is deleted, so it never counts in `periodCount`. Extending the current period or changing plan moves the scheduled one so that it stays contiguous; changing to a platform-charged plan, or a **Radical Cancellation**, discards it. Rationale: [ADR 0007](./docs/adr/0007-renewal-on-the-same-subscription.md).
+Never renewed: a **Session Pack** (at X it is another subscription) and one ended by **Radical Cancellation** (coming back is always another subscription). The resulting period must end after today. At most one thing is scheduled ahead per plan, a period or a **Future Subscription**. Assigning another date **replaces** it, in either direction: the date is judged as if nothing were scheduled (X is the original end when the current period was **trimmed**), and a refused request leaves everything as it was. Until it starts, an administrator can annul a scheduled period with `annulScheduledPeriod` (a Future Subscription, with `radicalCancelSubscription`); both ways a trimmed period recovers its original end, also when it is a **Session Pack** trimmed by another subscription. An annulled period is deleted, so it never counts in `periodCount`.
+
+Renewing, trimming and replacing what is scheduled need `plans:manage` **in the company of the plan**, whichever company the caller has active. A plain signup, with nothing to renew or replace, does not.
+
+Extending the current period or changing plan moves the scheduled one so that it stays contiguous; changing to a platform-charged plan, or a **Radical Cancellation**, discards it. Rationale: [ADR 0007](./docs/adr/0007-renewal-on-the-same-subscription.md).
 
 **Trim (Recorte)**:
 Starting the next period of a live **External Plan** before X. It needs `confirmTrim` in `createSubscription` (same permission as the **Radical Cancellation**); without it the date is the usual conflict and nothing changes. The current period ends at the chosen day and the next one starts there, so access never stops. A **Session Pack** closes at that date instead (`EXPIRED`), losing its credits, and the next one is another subscription.
 
 - The date cannot be before today, nor leave the current period without a single day (`TRIM_LEAVES_NO_PERIOD`). A trim **today** takes effect at once: the current period ended at 00:00, the next one is already in progress and counts in `periodCount`, and it can no longer be annulled.
 - The trimmed period remembers in `originalEnd` the end it recovers if what follows is annulled or replaced. **Extending** it adds the days to both ends. Any operation that sets its end anew (`adminOverride`, changing plan, resuming) makes that end the one kept, and a **Radical Cancellation** forgets it: annulling later never brings back an older end.
-- Extending, overriding the end of or resuming a subscription pushes back the one waiting to follow it on the same plan, and is refused if that one has already started.
+- Extending, overriding the end of or resuming a subscription pushes back the one waiting to follow it on the same plan, and is refused if that one has already started. **Changing plan** does the same with a **Future Subscription** to the new plan, which waits until the access of the changed one ends, its scheduled period included.
+- A closed subscription cannot be extended (`SUBSCRIPTION_ALREADY_CLOSED`): renewing is what reopens it.
 - The member is notified of the new dates, and again if annulling or replacing changes them.
 
 **Subscription State (subscriptionState)**:
@@ -119,16 +129,19 @@ Rules:
 Rationale for evaluating at booking, for ignoring Future Subscriptions and for the absence of any bypass or eviction: [ADR 0005](./docs/adr/0005-plan-restriction-evaluated-at-booking.md). For evaluating against a *set* of live subscriptions rather than a single one: [ADR 0006](./docs/adr/0006-multiple-concurrent-subscriptions.md).
 
 **Invariant — CANCELED means the paid period is over**:
-A `CANCELED` subscription never holds a still-live paid period: `CANCELED ⇒ currentPeriodEnd <= now`. This now holds **by construction**, not by convention (see [ADR 0003](./docs/adr/0003-deferred-only-cancellation.md)). There are exactly two live routes into `CANCELED`, both invariant-preserving:
+A `CANCELED` subscription never holds a still-live paid period: `CANCELED ⇒ currentPeriodEnd <= now`. This now holds **by construction**, not by convention (see [ADR 0003](./docs/adr/0003-deferred-only-cancellation.md)). There are three live routes into `CANCELED`, all invariant-preserving:
 
 - **Deferred (default):** the billing CRON (`processBillingCycle`) fires when `currentPeriodEnd <= now`. Standard cancellation (`cancelSubscription`) is *always* deferred — it only sets `cancelAtPeriodEnd = true` and leaves `status`/`currentPeriodEnd` intact, so the member keeps access for the period they paid for. The `cancelAtPeriodEnd` input field is retained-but-ignored.
 - **Radical (admin-only):** `radicalCancelSubscription` terminates immediately and *truncates* the period (`canceledAt = endedAt = currentPeriodEnd = now`, `nextBillingDate` cleared), forfeiting the member's remaining days. Gated by `plansPermissions.CREATE_UPDATE_DELETE`; requires a mandatory reason.
+- **Taken over (assignment):** `createSubscription` closes what the new assignment replaces: a **Future Subscription** that had not started, truncated like a radical cancellation, and a **Session Pack** **trimmed** today, whose period has just ended.
 
-**Closing reason** (`Subscription.closingReason`): both routes end in `CANCELED`, so the subscription records *why* it ended. It is set exactly while the subscription is `CANCELED` and cleared when it is reopened:
+Rows from before that ADR may break it: an immediate cancellation used to leave `currentPeriodEnd` in the future. They are recorded as `RADICAL_CANCELLATION`. Should an `EXPIRED` one still have its end ahead, renewing it reopens it at once.
+
+**Closing reason** (`Subscription.closingReason`): every route ends in `CANCELED`, so the subscription records *why* it ended. It is set exactly while the subscription is `CANCELED` and cleared when it is reopened:
 
 - `EXPIRED` — its period ran out and nobody renewed it, whether it was a plain subscription, a **Session Pack** (exhausting its credits does not close it) or one with a payment pending. The only reason that leaves an **External Plan** renewable.
 - `RADICAL_CANCELLATION` — an administrator cut it short.
-- `ANNULLED` — a **Future Subscription** radically cancelled before it started: it never granted access.
+- `ANNULLED` — a **Future Subscription** that never started, whether an administrator cancelled it or another assignment replaced it: it never granted access.
 
 An **External Plan** always closes when its period ends, whatever `cancelAtPeriodEnd` says, unless an administrator has scheduled a **Renewal**, in which case the CRON moves it on to that period. The CRON never renews it by itself nor turns its trial into a period, `forceRenewal` is refused, and so is `reactivateSubscription` once it is closed.
 

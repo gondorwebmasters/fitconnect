@@ -1,6 +1,6 @@
 # 0007-renewal-on-the-same-subscription
 
-> **Estado: acordado, implementación en curso.** Reemplaza en parte al
+> **Estado: implementado.** Reemplaza en parte al
 > [ADR 0002](./0002-future-subscriptions-scheduling.md): encadenar un plan por
 > tiempo sin hueco deja de ser una Suscripción Futura.
 
