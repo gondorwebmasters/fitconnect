@@ -4,7 +4,7 @@ import moment from 'moment';
 import { Customer } from '../entities/Customer';
 import { Invoice } from '../entities/Invoice';
 import { PaymentMethod, PaymentMethodStatus } from '../entities/PaymentMethod';
-import { Plan, PlanInterval } from '../entities/Plan';
+import { Plan } from '../entities/Plan';
 import { Subscription, SubscriptionStatus } from '../entities/Subscription';
 import { User } from '../entities/User';
 import {
@@ -37,6 +37,7 @@ import {
 import { InvoiceService } from './invoice.service';
 import { NotificationService } from './notification.service';
 import { PaymentProcessor } from './payment-processor.interface';
+import { SubscriptionPeriodService } from './subscription-period.service';
 import { TransactionService } from './transaction.service';
 
 // ─────────────────────────────────────────────
@@ -149,6 +150,7 @@ const DUNNING_CONFIG = {
  */
 export class SubscriptionService extends BaseService {
   private readonly entitlement: EntitlementService;
+  private readonly periods: SubscriptionPeriodService;
   private readonly customerService: CustomerService;
   private readonly invoiceService: InvoiceService;
   private readonly transactionService: TransactionService;
@@ -158,6 +160,7 @@ export class SubscriptionService extends BaseService {
   constructor(em: EntityManager, paymentProcessor: PaymentProcessor) {
     super(em, paymentProcessor);
     this.entitlement = new EntitlementService(em);
+    this.periods = new SubscriptionPeriodService(em);
     this.customerService = new CustomerService(em);
     this.invoiceService = new InvoiceService(em);
     this.transactionService = new TransactionService(em, paymentProcessor);
@@ -543,7 +546,7 @@ export class SubscriptionService extends BaseService {
     this.applyCanceledTransition(subscription, now);
     // Trunca el período pagado: el invariante CANCELED ⇒ período terminado se
     // mantiene por construcción, y el miembro pierde los días restantes.
-    subscription.currentPeriodEnd = now;
+    await this.periods.cutPeriod(subscription, now);
     subscription.cancelAtPeriodEnd = false;
 
     this.appendHistory(
@@ -712,12 +715,7 @@ export class SubscriptionService extends BaseService {
     const isFree = subscription.plan.amount === 0;
 
     subscription.status = SubscriptionStatus.ACTIVE;
-    subscription.currentPeriodStart = now;
-    subscription.currentPeriodEnd = this.calculatePeriodEnd(
-      now,
-      subscription.plan
-    );
-    subscription.nextBillingDate = subscription.currentPeriodEnd;
+    await this.periods.startPeriod(subscription, now);
     subscription.failedPaymentAttempts = 0;
 
     this.appendHistory(
@@ -818,12 +816,7 @@ export class SubscriptionService extends BaseService {
     subscription.canceledAt = undefined;
     subscription.endedAt = undefined;
     subscription.cancelAtPeriodEnd = false;
-    subscription.currentPeriodStart = now;
-    subscription.currentPeriodEnd = this.calculatePeriodEnd(
-      now,
-      subscription.plan
-    );
-    subscription.nextBillingDate = subscription.currentPeriodEnd;
+    await this.periods.startPeriod(subscription, now);
 
     this.appendHistory(
       subscription,
@@ -962,7 +955,7 @@ export class SubscriptionService extends BaseService {
 
     if (input.currentPeriodEnd !== undefined) {
       const old = subscription.currentPeriodEnd?.toISOString() ?? 'none';
-      subscription.currentPeriodEnd = input.currentPeriodEnd;
+      await this.periods.changePeriodEnd(subscription, input.currentPeriodEnd);
       changes.push(
         `currentPeriodEnd: ${old} → ${input.currentPeriodEnd.toISOString()}`
       );
@@ -1086,7 +1079,7 @@ export class SubscriptionService extends BaseService {
     const oldEnd = subscription.currentPeriodEnd ?? new Date();
     const newEnd = this.addDays(oldEnd, days);
 
-    subscription.currentPeriodEnd = newEnd;
+    await this.periods.changePeriodEnd(subscription, newEnd);
     subscription.nextBillingDate = newEnd;
 
     this.appendHistory(
@@ -1532,24 +1525,7 @@ export class SubscriptionService extends BaseService {
     const newStart = newStartDate
       ? moment(newStartDate).startOf('day')
       : moment().startOf('day');
-    const newStartJS = newStart.toDate();
-    const newEndJS = this.calculatePeriodEnd(newStartJS, newPlan);
-
-    subscription.currentPeriodStart = newStartJS;
-    subscription.currentPeriodEnd = newEndJS;
-    subscription.nextBillingDate = newEndJS;
-
-    if (subscription.trialStart && subscription.trialEnd) {
-      const trialDays = moment(subscription.trialEnd).diff(
-        moment(subscription.trialStart),
-        'days'
-      );
-      subscription.trialStart = newStartJS;
-      subscription.trialEnd = this.addDays(newStartJS, trialDays);
-      subscription.currentPeriodEnd = subscription.trialEnd;
-      subscription.nextBillingDate = subscription.trialEnd;
-    }
-
+    await this.periods.movePeriod(subscription, newPlan, newStart.toDate());
     await this.em.flush();
   }
 
@@ -1588,44 +1564,44 @@ export class SubscriptionService extends BaseService {
       : undefined;
     const periodEnd = isTrialing
       ? trialEnd!
-      : this.calculatePeriodEnd(baseStart, plan);
+      : this.periods.calculatePeriodEnd(baseStart, plan);
 
-    const subscription = this.em.create(Subscription, {
-      user,
-      customer,
-      plan,
-      defaultPaymentMethod: paymentMethod ?? undefined,
-      company: billingCompanyId,
-      status: isTrialing
-        ? SubscriptionStatus.TRIALING
-        : SubscriptionStatus.INCOMPLETE,
-      currentPeriodStart: baseStart,
-      currentPeriodEnd: periodEnd,
-      trialStart,
-      trialEnd,
-      nextBillingDate: periodEnd,
-      quantity: input.quantity ?? 1,
-      failedPaymentAttempts: 0,
-      ...this.buildCreditSnapshot(plan),
-      // TEMPORAL: toda suscripcion nueva nace marcada para cancelarse al
-      // terminar su periodo actual. El CRON (processBillingCycle) ya
-      // respeta este flag y la pasara a CANCELED en cuanto currentPeriodEnd
-      // se cumpla, sin renovacion automatica. Pendiente: cuando se
-      // implemente el flujo de renovacion real en produccion, este valor
-      // dejara de ser fijo y pasara a depender de la decision del usuario
-      // (ej. un toggle de "renovacion automatica" en el input).
-      // EXCEPCION PERMANENTE: un Session Pack nunca se auto-renueva, asi que
-      // para packs este flag seguira siendo true aunque llegue ese toggle.
-      cancelAtPeriodEnd: true,
-      metadata: {
-        ...input.metadata,
-        history: [
-          this.buildHistoryEntry('created', 'system', 'Subscription created'),
-        ],
+    const subscription = this.periods.createWithFirstPeriod(
+      {
+        user,
+        customer,
+        plan,
+        defaultPaymentMethod: paymentMethod ?? undefined,
+        company: billingCompanyId,
+        status: isTrialing
+          ? SubscriptionStatus.TRIALING
+          : SubscriptionStatus.INCOMPLETE,
+        trialStart,
+        trialEnd,
+        quantity: input.quantity ?? 1,
+        failedPaymentAttempts: 0,
+        ...this.buildCreditSnapshot(plan),
+        // TEMPORAL: toda suscripcion nueva nace marcada para cancelarse al
+        // terminar su periodo actual. El CRON (processBillingCycle) ya
+        // respeta este flag y la pasara a CANCELED en cuanto currentPeriodEnd
+        // se cumpla, sin renovacion automatica. Pendiente: cuando se
+        // implemente el flujo de renovacion real en produccion, este valor
+        // dejara de ser fijo y pasara a depender de la decision del usuario
+        // (ej. un toggle de "renovacion automatica" en el input).
+        // EXCEPCION PERMANENTE: un Session Pack nunca se auto-renueva, asi que
+        // para packs este flag seguira siendo true aunque llegue ese toggle.
+        cancelAtPeriodEnd: true,
+        metadata: {
+          ...input.metadata,
+          history: [
+            this.buildHistoryEntry('created', 'system', 'Subscription created'),
+          ],
+        },
       },
-    });
+      baseStart,
+      periodEnd
+    );
 
-    this.em.persist(subscription);
     await this.em.flush();
 
     if (!isTrialing) {
@@ -1662,7 +1638,7 @@ export class SubscriptionService extends BaseService {
     input: CreateSubscriptionInput
   ): Promise<ServiceResponse> {
     const backdatedStart = moment(input.startDate).startOf('day').toDate();
-    const periodEnd = this.calculatePeriodEnd(backdatedStart, plan);
+    const periodEnd = this.periods.calculatePeriodEnd(backdatedStart, plan);
     // input.companyId es obligatorio (validateCreateInput) y resolveBilling
     // devuelve como mínimo ese valor, así que la empresa siempre está resuelta.
     const billingCompanyId =
@@ -1678,38 +1654,38 @@ export class SubscriptionService extends BaseService {
 
     const customer = await this.customerService.getOrCreateCustomer(user);
 
-    const subscription = this.em.create(Subscription, {
-      user,
-      customer,
-      plan,
-      company: billingCompanyId,
-      status: SubscriptionStatus.ACTIVE,
-      currentPeriodStart: backdatedStart,
-      currentPeriodEnd: periodEnd,
-      nextBillingDate: periodEnd,
-      quantity: input.quantity ?? 1,
-      failedPaymentAttempts: 0,
-      ...this.buildCreditSnapshot(plan),
-      // Misma regla TEMPORAL que createSubscriptionFromScratch: nace marcada
-      // para cancelarse al terminar su período; el CRON la pasará a CANCELED
-      // cuando currentPeriodEnd venza. (Para packs, permanente: nunca renuevan.)
-      cancelAtPeriodEnd: true,
-      metadata: {
-        ...input.metadata,
-        backdated: true,
-        history: [
-          this.buildHistoryEntry(
-            'backdated_cash',
-            'system',
-            `Backdated (cash/manual) subscription created. ` +
-              `Backdated start ${moment(backdatedStart).format('YYYY-MM-DD')}, ` +
-              `period ends ${moment(periodEnd).format('YYYY-MM-DD')}.`
-          ),
-        ],
+    const subscription = this.periods.createWithFirstPeriod(
+      {
+        user,
+        customer,
+        plan,
+        company: billingCompanyId,
+        status: SubscriptionStatus.ACTIVE,
+        quantity: input.quantity ?? 1,
+        failedPaymentAttempts: 0,
+        ...this.buildCreditSnapshot(plan),
+        // Misma regla TEMPORAL que createSubscriptionFromScratch: nace marcada
+        // para cancelarse al terminar su período; el CRON la pasará a CANCELED
+        // cuando currentPeriodEnd venza. (Para packs, permanente: nunca renuevan.)
+        cancelAtPeriodEnd: true,
+        metadata: {
+          ...input.metadata,
+          backdated: true,
+          history: [
+            this.buildHistoryEntry(
+              'backdated_cash',
+              'system',
+              `Backdated (cash/manual) subscription created. ` +
+                `Backdated start ${moment(backdatedStart).format('YYYY-MM-DD')}, ` +
+                `period ends ${moment(periodEnd).format('YYYY-MM-DD')}.`
+            ),
+          ],
+        },
       },
-    });
+      backdatedStart,
+      periodEnd
+    );
 
-    this.em.persist(subscription);
     await this.em.flush();
 
     return createServiceResponse(
@@ -1799,7 +1775,7 @@ export class SubscriptionService extends BaseService {
       await this.applyPlanChangeProration(subscription, oldPlan, newPlan, now);
     }
 
-    this.applyNewPlanToSubscription(subscription, newPlan, now);
+    await this.periods.changePeriodPlan(subscription, newPlan, now);
 
     this.appendHistory(
       subscription,
@@ -2056,33 +2032,11 @@ export class SubscriptionService extends BaseService {
   }
 
   // ═══════════════════════════════════════════
-  // CRON: CICLO DE FACTURACIÓN
-  // ═══════════════════════════════════════════
-
-  /**
-   * Aplica el nuevo plan a la suscripción y recalcula su período/próximo cobro.
-   */
-  private applyNewPlanToSubscription(
-    subscription: Subscription,
-    newPlan: Plan,
-    now: Date
-  ): void {
-    subscription.plan = newPlan;
-    subscription.currentPeriodEnd = this.calculatePeriodEnd(
-      subscription.currentPeriodStart ?? now,
-      newPlan
-    );
-    subscription.nextBillingDate = subscription.currentPeriodEnd;
-  }
-
-  // ═══════════════════════════════════════════
   // LÓGICA DE COBRO Y DUNNING
   // ═══════════════════════════════════════════
 
   private async attemptCharge(subscription: Subscription): Promise<void> {
     const now = moment().startOf('day').toDate();
-    const isFuture =
-      subscription.currentPeriodStart && subscription.currentPeriodStart > now;
 
     if (subscription.plan.amount === 0) {
       subscription.status = SubscriptionStatus.ACTIVE;
@@ -2095,12 +2049,7 @@ export class SubscriptionService extends BaseService {
         !subscription.currentPeriodStart ||
         moment(subscription.currentPeriodStart).isSame(now, 'day');
       if (startsToday) {
-        subscription.currentPeriodStart = now;
-        subscription.currentPeriodEnd = this.calculatePeriodEnd(
-          now,
-          subscription.plan
-        );
-        subscription.nextBillingDate = subscription.currentPeriodEnd;
+        await this.periods.startPeriod(subscription, now);
       }
       this.appendHistory(
         subscription,
@@ -2141,14 +2090,7 @@ export class SubscriptionService extends BaseService {
       await this.invoiceService.markAsPaid(invoice.id, now);
 
       subscription.status = SubscriptionStatus.ACTIVE;
-      if (!isFuture) {
-        subscription.currentPeriodStart = now;
-        subscription.currentPeriodEnd = this.calculatePeriodEnd(
-          now,
-          subscription.plan
-        );
-        subscription.nextBillingDate = subscription.currentPeriodEnd;
-      }
+      await this.periods.startPaidPeriod(subscription, now, invoice);
       subscription.failedPaymentAttempts = 0;
       subscription.metadata = {
         ...subscription.metadata,
@@ -2185,14 +2127,7 @@ export class SubscriptionService extends BaseService {
       await this.invoiceService.markAsPaid(invoice.id, now);
 
       subscription.status = SubscriptionStatus.ACTIVE;
-      if (!isFuture) {
-        subscription.currentPeriodStart = now;
-        subscription.currentPeriodEnd = this.calculatePeriodEnd(
-          now,
-          subscription.plan
-        );
-        subscription.nextBillingDate = subscription.currentPeriodEnd;
-      }
+      await this.periods.startPaidPeriod(subscription, now, invoice);
       subscription.failedPaymentAttempts = 0;
 
       if (pendingCredit > 0) {
@@ -2272,13 +2207,8 @@ export class SubscriptionService extends BaseService {
     const now = new Date();
     const isFree = subscription.plan.amount === 0;
     subscription.status = SubscriptionStatus.ACTIVE;
-    subscription.currentPeriodStart = now;
-    subscription.currentPeriodEnd = this.calculatePeriodEnd(
-      now,
-      subscription.plan
-    );
+    await this.periods.startPeriod(subscription, now);
     subscription.failedPaymentAttempts = 0;
-    subscription.nextBillingDate = subscription.currentPeriodEnd;
 
     this.appendHistory(
       subscription,
@@ -2430,7 +2360,7 @@ export class SubscriptionService extends BaseService {
 
     // Plan gratuito con inicio en el pasado: solo si aún queda período vivo.
     if (start.isBefore(today, 'day')) {
-      const periodEnd = this.calculatePeriodEnd(
+      const periodEnd = this.periods.calculatePeriodEnd(
         moment(startDate).startOf('day').toDate(),
         plan
       );
@@ -2660,22 +2590,6 @@ export class SubscriptionService extends BaseService {
       creditsTotal: plan.sessionCount ?? null,
       creditsUsed: 0,
     };
-  }
-
-  private calculatePeriodEnd(start: Date, plan: Plan): Date {
-    const count = plan.intervalCount ?? 1;
-    switch (plan.interval) {
-      case PlanInterval.DAY:
-        return this.addDays(start, count);
-      case PlanInterval.WEEK:
-        return this.addDays(start, count * 7);
-      case PlanInterval.MONTH:
-        return this.addMonths(start, count);
-      case PlanInterval.YEAR:
-        return this.addYears(start, count);
-      default:
-        return this.addMonths(start, 1);
-    }
   }
 
   private async notifyUser(subscription: Subscription): Promise<void> {
