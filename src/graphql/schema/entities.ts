@@ -315,6 +315,8 @@ type Subscription {
     canceledAt: DateTime
     cancelAtPeriodEnd: Boolean
     endedAt: DateTime
+    """Por qué terminó. null mientras no esté canceled."""
+    closingReason: SubscriptionClosingReason
     quantity: Int
     nextBillingDate: DateTime
     failedPaymentAttempts: Int!

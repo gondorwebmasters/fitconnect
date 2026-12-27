@@ -190,8 +190,8 @@ describe('SubscriptionService — period dates left by each operation', () => {
     expectPeriod(NOW, new Date(2026, 3, 10, 15, 30));
   });
 
-  it('reactivating a free subscription starts a period now', async () => {
-    subscription.status = SubscriptionStatus.CANCELED;
+  it('reactivating a live external subscription starts a period now', async () => {
+    subscription.status = SubscriptionStatus.PAST_DUE;
 
     await service.reactivateSubscription('sub-1');
 
@@ -243,10 +243,12 @@ describe('SubscriptionService — period dates left by each operation', () => {
 
   it('the billing cycle turns an expired trial into a regular period', async () => {
     subscription = buildSubscription({
+      plan: PAID_PLAN,
       status: SubscriptionStatus.TRIALING,
       trialStart: START,
       trialEnd: TODAY,
     });
+    chargeWill('succeeded');
     found = where =>
       where.status === SubscriptionStatus.TRIALING ? [subscription] : [];
 

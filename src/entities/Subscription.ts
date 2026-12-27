@@ -30,6 +30,21 @@ export enum SubscriptionStatus {
 }
 
 /**
+ * Por qué terminó una suscripción. Solo la tienen las `CANCELED`; al reabrirla
+ * se borra. Ver ADR 0007.
+ *
+ * - EXPIRED:              acabó su periodo y nadie la renovó (**Lapsed**). Es la
+ *                         única que se puede renovar.
+ * - RADICAL_CANCELLATION: un administrador la cortó antes de tiempo.
+ * - ANNULLED:             una **Suscripción Futura** anulada: nunca dio acceso.
+ */
+export enum SubscriptionClosingReason {
+  EXPIRED = 'expired',
+  RADICAL_CANCELLATION = 'radical_cancellation',
+  ANNULLED = 'annulled',
+}
+
+/**
  * Estado de acceso derivado (no persistido) de un miembro respecto a su
  * suscripción en la empresa activa. Se calcula en cada login/getMe y alimenta
  * el banner informativo de la app. Ver `subscriptionState` en CONTEXT.md.
@@ -97,6 +112,10 @@ export class Subscription extends BaseEntity {
 
   @Property({ type: 'datetime', nullable: true })
   endedAt?: Date;
+
+  /** Por qué terminó; sin valor mientras no esté `CANCELED`. */
+  @Enum({ items: () => SubscriptionClosingReason, nullable: true })
+  closingReason?: SubscriptionClosingReason;
 
   @Property({ type: 'bigint', nullable: true })
   quantity?: number;

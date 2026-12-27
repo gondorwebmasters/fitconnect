@@ -5,7 +5,11 @@ import { Customer } from '../entities/Customer';
 import { Invoice } from '../entities/Invoice';
 import { PaymentMethod, PaymentMethodStatus } from '../entities/PaymentMethod';
 import { Plan } from '../entities/Plan';
-import { Subscription, SubscriptionStatus } from '../entities/Subscription';
+import {
+  Subscription,
+  SubscriptionClosingReason,
+  SubscriptionStatus,
+} from '../entities/Subscription';
 import { User } from '../entities/User';
 import {
   CurrentUser,
@@ -543,7 +547,13 @@ export class SubscriptionService extends BaseService {
     }
     // Una futura que aún no ha empezado no se corta: se anula.
     const annulsFuture = isFutureSubscription(subscription);
-    this.applyCanceledTransition(subscription, now);
+    this.applyCanceledTransition(
+      subscription,
+      now,
+      annulsFuture
+        ? SubscriptionClosingReason.ANNULLED
+        : SubscriptionClosingReason.RADICAL_CANCELLATION
+    );
     // Trunca el período pagado: el invariante CANCELED ⇒ período terminado se
     // mantiene por construcción, y el miembro pierde los días restantes.
     await this.periods.cutPeriod(subscription, now);
@@ -748,7 +758,8 @@ export class SubscriptionService extends BaseService {
   /**
    * Reactiva una suscripción en estado PAST_DUE o CANCELED.
    *
-   * Plan gratuito → ACTIVE directo, sin requerir método de pago.
+   * External Plan → ACTIVE directo, sin requerir método de pago; si ya está
+   * cerrada se rechaza, porque volver depende siempre de un administrador.
    * PAST_DUE → intenta cobrar las facturas pendientes y vuelve a ACTIVE.
    * CANCELED → crea un período nuevo desde hoy e intenta cobrar.
    *
@@ -790,7 +801,13 @@ export class SubscriptionService extends BaseService {
       );
     }
 
-    const isFree = subscription.plan.amount === 0;
+    const isFree = this.isExternalPlan(subscription.plan);
+
+    if (isFree && this.isClosed(subscription)) {
+      throw new BadRequestError(
+        BAD_REQUEST_ERRORS.CANNOT_REACTIVATE_EXTERNAL_PLAN
+      );
+    }
 
     if (!isFree) {
       const pm =
@@ -815,6 +832,7 @@ export class SubscriptionService extends BaseService {
     subscription.failedPaymentAttempts = 0;
     subscription.canceledAt = undefined;
     subscription.endedAt = undefined;
+    subscription.closingReason = undefined;
     subscription.cancelAtPeriodEnd = false;
     await this.periods.startPeriod(subscription, now);
 
@@ -944,6 +962,8 @@ export class SubscriptionService extends BaseService {
 
       const oldStatus = subscription.status;
       subscription.status = input.status;
+      // Nunca se llega aquí hacia CANCELED: deja de estar cerrada.
+      subscription.closingReason = undefined;
 
       if (input.status === SubscriptionStatus.ACTIVE) {
         subscription.canceledAt = undefined;
@@ -1001,7 +1021,8 @@ export class SubscriptionService extends BaseService {
   }
 
   /**
-   * Fuerza la renovación de una suscripción activa ahora mismo.
+   * Fuerza la renovación de una suscripción activa ahora mismo. Se rechaza en
+   * un External Plan: no hay cobro que forzar.
    */
   public async forceRenewal(
     subscriptionId: string,
@@ -1016,6 +1037,12 @@ export class SubscriptionService extends BaseService {
 
     if (!subscription) throw new NotFoundError('Subscription');
     this.assertBelongsToCompany(subscription, requesterCompanyId);
+
+    if (this.isExternalPlan(subscription.plan)) {
+      throw new BadRequestError(
+        BAD_REQUEST_ERRORS.EXTERNAL_PLAN_CANNOT_FORCE_RENEWAL
+      );
+    }
 
     const validStatuses = [
       SubscriptionStatus.ACTIVE,
@@ -1418,32 +1445,41 @@ export class SubscriptionService extends BaseService {
 
   /**
    * Punto de entrada del CRON de billing — ejecutar una vez al día (02:00 UTC).
+   *
+   * @remarks Un **External Plan** se cierra siempre al acabar su periodo, diga
+   * lo que diga `cancelAtPeriodEnd`, y nunca llega a los pasos que abren uno
+   * nuevo (fin de trial y renovación): solo un administrador lo renueva.
    */
   public async processBillingCycle(): Promise<void> {
     console.log('[CRON] processBillingCycle — start');
     const now = moment().toDate();
 
-    const pendingCancellations = await this.em.find(
+    const endedSubscriptions = await this.em.find(
       Subscription,
       {
-        cancelAtPeriodEnd: true,
+        // Una ya cerrada no se vuelve a cerrar: perdería su motivo y la fecha
+        // en que terminó.
+        status: { $ne: SubscriptionStatus.CANCELED },
         currentPeriodEnd: { $lte: now },
+        $or: [{ cancelAtPeriodEnd: true }, { plan: { amount: 0 } }],
       },
       { populate: ['user'] }
     );
 
-    console.log(`[CRON] ${pendingCancellations.length} deferred cancellations`);
-    for (const sub of pendingCancellations) {
-      this.applyCanceledTransition(sub, now);
+    console.log(`[CRON] ${endedSubscriptions.length} subscriptions ended`);
+    for (const sub of endedSubscriptions) {
+      this.applyCanceledTransition(sub, now, SubscriptionClosingReason.EXPIRED);
       this.appendHistory(
         sub,
         'canceled',
         'system',
-        'Canceled at period end (scheduled)'
+        sub.cancelAtPeriodEnd
+          ? 'Canceled at period end (scheduled)'
+          : 'Closed at period end: an external plan never renews by itself'
       );
     }
 
-    if (pendingCancellations.length > 0) {
+    if (endedSubscriptions.length > 0) {
       await this.em.flush();
     }
 
@@ -1452,6 +1488,7 @@ export class SubscriptionService extends BaseService {
       {
         status: SubscriptionStatus.TRIALING,
         trialEnd: { $lte: now },
+        plan: { amount: { $gt: 0 } },
       },
       { populate: ['user', 'plan', 'customer', 'defaultPaymentMethod'] }
     );
@@ -1466,7 +1503,7 @@ export class SubscriptionService extends BaseService {
       {
         status: SubscriptionStatus.ACTIVE,
         nextBillingDate: { $lte: now },
-        // plan: { amount: { $gt: 0 } },
+        plan: { amount: { $gt: 0 } },
       },
       { populate: ['user', 'plan', 'customer', 'defaultPaymentMethod'] }
     );
@@ -2201,11 +2238,11 @@ export class SubscriptionService extends BaseService {
     await this.em.flush();
   }
 
+  /** Solo planes cobrados: el trial de un External Plan acaba con su periodo. */
   private async transitionTrialToActive(
     subscription: Subscription
   ): Promise<void> {
     const now = new Date();
-    const isFree = subscription.plan.amount === 0;
     subscription.status = SubscriptionStatus.ACTIVE;
     await this.periods.startPeriod(subscription, now);
     subscription.failedPaymentAttempts = 0;
@@ -2219,16 +2256,10 @@ export class SubscriptionService extends BaseService {
 
     await this.em.flush();
 
-    if (isFree) {
-      console.log(
-        `[Billing] Trial ended for free subscription ${subscription.id}. No charge needed.`
-      );
-    } else {
-      console.log(
-        `[Billing] Trial ended for subscription ${subscription.id}. Attempting first charge.`
-      );
-      await this.attemptCharge(subscription);
-    }
+    console.log(
+      `[Billing] Trial ended for subscription ${subscription.id}. Attempting first charge.`
+    );
+    await this.attemptCharge(subscription);
   }
 
   // ═══════════════════════════════════════════
@@ -2238,12 +2269,18 @@ export class SubscriptionService extends BaseService {
   /**
    * Transición común a CANCELED que comparten las dos únicas rutas vivas: el
    * CRON de billing (cancelación diferida) y la cancelación radical de admin.
-   * Fija el estado y las fechas de cancelación/fin y limpia el próximo cobro.
+   * Fija el estado, el motivo y las fechas de cancelación/fin y limpia el
+   * próximo cobro.
    * Cada llamador añade su propia entrada de historial, y la ruta radical trunca
    * además currentPeriodEnd = now. Ver ADR 0003.
    */
-  private applyCanceledTransition(subscription: Subscription, now: Date): void {
+  private applyCanceledTransition(
+    subscription: Subscription,
+    now: Date,
+    reason: SubscriptionClosingReason
+  ): void {
     subscription.status = SubscriptionStatus.CANCELED;
+    subscription.closingReason = reason;
     subscription.canceledAt = now;
     subscription.endedAt = now;
     subscription.nextBillingDate = undefined;
@@ -2570,6 +2607,11 @@ export class SubscriptionService extends BaseService {
       isDefault: true,
       status: PaymentMethodStatus.ACTIVE,
     });
+  }
+
+  /** **External Plan**: la plataforma no lo cobra. */
+  private isExternalPlan(plan: Plan): boolean {
+    return plan.amount === 0;
   }
 
   /** Un plan es Session Pack si tiene un nº finito de créditos. */
