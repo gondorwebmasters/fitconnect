@@ -1,4 +1,9 @@
-import { EntityManager, LockMode, QueryOrder } from '@mikro-orm/core';
+import {
+  EntityManager,
+  FilterQuery,
+  LockMode,
+  QueryOrder,
+} from '@mikro-orm/core';
 
 import { Company } from '../entities/Company';
 import { Customer } from '../entities/Customer';
@@ -621,16 +626,18 @@ export class SubscriptionService extends BaseService {
     plan: Plan,
     company?: Company | string
   ): Promise<Subscription[]> {
-    return this.em.find(
-      Subscription,
-      { user, plan, company: company ?? null },
-      {
-        filters: false,
-        lockMode: LockMode.PESSIMISTIC_WRITE,
-        orderBy: { id: 'asc' },
-        refresh: true,
-      }
-    );
+    return this.lockSubscriptions({ user, plan, company: company ?? null });
+  }
+
+  private lockSubscriptions(
+    where: FilterQuery<Subscription>
+  ): Promise<Subscription[]> {
+    return this.em.find(Subscription, where, {
+      filters: false,
+      lockMode: LockMode.PESSIMISTIC_WRITE,
+      orderBy: { id: 'asc' },
+      refresh: true,
+    });
   }
 
   /**
@@ -774,17 +781,12 @@ export class SubscriptionService extends BaseService {
     }
 
     return this.inTransaction(async service => {
-      // En orden fijo, para que dos cambios cruzados no se bloqueen entre sí.
-      const plans = [subscription.plan, newPlan].sort((a, b) =>
-        a.id < b.id ? -1 : 1
-      );
-      for (const plan of plans) {
-        await service.lockSubscriptionsToPlan(
-          subscription.user,
-          plan,
-          subscription.company
-        );
-      }
+      // Todas las del miembro, no solo las de los dos planes: si aún no tiene
+      // ninguna al nuevo, no habría nada que hiciera esperar a otro cambio.
+      await service.lockSubscriptions({
+        user: subscription.user,
+        company: subscription.company ?? null,
+      });
       const locked = await service.resolveChangePlanTargets(input);
       return service.executePlanChange(
         locked.subscription,

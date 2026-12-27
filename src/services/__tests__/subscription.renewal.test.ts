@@ -1377,7 +1377,7 @@ describe('SubscriptionService — renewing at the end of the last period', () =>
       em.find.mockImplementation(
         async (entity: any, where: any, options: any) => {
           if (options?.lockMode) {
-            locks.push({ plan: where.plan.id, inTransaction });
+            locks.push({ plan: where.plan?.id ?? 'any', inTransaction });
           }
           return find(entity, where);
         }
@@ -1416,7 +1416,7 @@ describe('SubscriptionService — renewing at the end of the last period', () =>
       expect(locks).toEqual(LOCKED);
     });
 
-    it('changing plan locks both plans, always in the same order', async () => {
+    it('changing plan locks everything the member has: the new plan may have nothing', async () => {
       const held = hold({ plan: { ...plan, id: 'plan-z' } });
 
       await service.changePlan({
@@ -1424,10 +1424,7 @@ describe('SubscriptionService — renewing at the end of the last period', () =>
         newPlanId: 'plan-monthly',
       });
 
-      expect(locks).toEqual([
-        { plan: 'plan-monthly', inTransaction: true },
-        { plan: 'plan-z', inTransaction: true },
-      ]);
+      expect(locks).toEqual([{ plan: 'any', inTransaction: true }]);
     });
 
     it('a change of plan that may charge stays out of a transaction', async () => {
