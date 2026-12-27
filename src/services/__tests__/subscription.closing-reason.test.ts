@@ -5,6 +5,7 @@ import {
   SubscriptionClosingReason,
   SubscriptionStatus,
 } from '../../entities/Subscription';
+import { matchesFilter } from '../../test-utils/matches-filter';
 import { BAD_REQUEST_ERRORS } from '../../utils/errors.util';
 import { SubscriptionService } from '../subscription.service';
 
@@ -13,32 +14,6 @@ jest.mock('../notification.service', () => ({
     sendToUser: jest.fn(async () => {}),
   })),
 }));
-
-/** Evalúa el subconjunto de filtros de MikroORM que usa el ciclo de billing. */
-function matches(value: any, condition: any): boolean {
-  if (condition instanceof Date)
-    return value?.getTime() === condition.getTime();
-  if (condition === null || typeof condition !== 'object') {
-    return value === condition;
-  }
-  return Object.entries(condition).every(([key, expected]: [string, any]) => {
-    switch (key) {
-      case '$or':
-        return expected.some((option: any) => matches(value, option));
-      case '$in':
-        return expected.includes(value);
-      case '$ne':
-        return value !== expected;
-      case '$gt':
-        return value > expected;
-      case '$lte':
-        return value !== undefined && value !== null && value <= expected;
-      default:
-        if (key.startsWith('$')) throw new Error(`Unsupported operator ${key}`);
-        return matches(value?.[key], expected);
-    }
-  });
-}
 
 /**
  * Por qué terminó una suscripción, y que un **External Plan** nunca se renueva
@@ -107,7 +82,7 @@ describe('SubscriptionService — why a subscription ended', () => {
         entity === Subscription ? subscription : null
       ),
       find: jest.fn(async (entity: any, where: any) =>
-        entity === Subscription && matches(subscription, where)
+        entity === Subscription && matchesFilter(subscription, where)
           ? [subscription]
           : []
       ),

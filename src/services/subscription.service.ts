@@ -29,9 +29,11 @@ import {
   INTERNAL_ERRORS,
   UnauthorizedError,
 } from '../utils/errors.util';
+import { isExternalPlan } from '../utils/plan.util';
 import {
   classifyStart,
   hasNotStarted,
+  isClosed,
   isOpen,
   isRenewable,
   isStillLive,
@@ -249,7 +251,7 @@ export class SubscriptionService extends BaseService {
 
     // Un alta con cobro no puede ir en una transacción: un rollback no
     // devolvería el dinero.
-    if (!this.isExternalPlan(plan)) {
+    if (!isExternalPlan(plan)) {
       return (await this.assignPlan(user, plan, input)).response;
     }
 
@@ -342,15 +344,33 @@ export class SubscriptionService extends BaseService {
 
     // Como máximo una Suscripción Futura **por plan** (ADR 0006, decisión 8):
     // la que ya hay a este plan se mueve, no se duplica.
-    const response = future
-      ? await this.moveFutureSubscriptionStart(future, plan, start)
-      : await this.createSubscriptionFromScratch(user, plan, input, start);
+    let subscription: Subscription;
+    let response: ServiceResponse;
+    if (future) {
+      subscription = future;
+      await this.periods.movePeriod(future, plan, start);
+      await this.em.flush();
+      response = createServiceResponse(
+        200,
+        'Subscription start date updated successfully',
+        true,
+        { subscription }
+      );
+    } else {
+      subscription = await this.createFromScratch(user, plan, input, start);
+      response = createServiceResponse(
+        201,
+        'Subscription created successfully',
+        true,
+        { subscription }
+      );
+    }
 
     const redates = last && (await this.redatePeriod(last, now, trimEnd));
 
     // Recortado hoy, su periodo ya ha acabado: no espera al cron, que la nueva
     // ya está vigente.
-    if (trimEnd && last && this.isClosed(last, now)) {
+    if (trimEnd && last && isClosed(last, now)) {
       this.applyCanceledTransition(
         last,
         now,
@@ -379,9 +399,6 @@ export class SubscriptionService extends BaseService {
 
     if (!redates) return { response };
 
-    const { subscription } = response as unknown as {
-      subscription: Subscription;
-    };
     return {
       response,
       redated: {
@@ -671,31 +688,6 @@ export class SubscriptionService extends BaseService {
   }
 
   /**
-   * Mueve la fecha de inicio de una **Suscripción Futura** ya programada al
-   * mismo plan, en vez de crear una segunda.
-   *
-   * @param scheduled - La futura programada a ese plan.
-   * @param plan - El plan, para recalcular el fin de periodo.
-   * @param start - Cuándo empieza ahora.
-   * @returns La misma suscripción, con su periodo nuevo.
-   */
-  private async moveFutureSubscriptionStart(
-    scheduled: Subscription,
-    plan: Plan,
-    start: Date
-  ): Promise<ServiceResponse> {
-    await this.periods.movePeriod(scheduled, plan, start);
-    await this.em.flush();
-
-    return createServiceResponse(
-      200,
-      'Subscription start date updated successfully',
-      true,
-      { subscription: scheduled }
-    );
-  }
-
-  /**
    * Cambia el plan de una suscripción activa con prorrateo opcional.
    * Punto de entrada público — resuelve la suscripción por ID y delega
    * el trabajo real a executePlanChange().
@@ -876,7 +868,7 @@ export class SubscriptionService extends BaseService {
         const now = new Date();
         await service.startScheduledPeriod(subscription, now);
         // Sobre una cerrada no se reescribe cuándo terminó.
-        if (service.isClosed(subscription, now)) {
+        if (isClosed(subscription, now)) {
           throw new BadRequestError(
             BAD_REQUEST_ERRORS.SUBSCRIPTION_ALREADY_CLOSED
           );
@@ -1026,7 +1018,7 @@ export class SubscriptionService extends BaseService {
     this.assertBelongsToCompany(subscription, requesterCompanyId);
 
     await this.startScheduledPeriod(subscription);
-    if (this.isClosed(subscription)) {
+    if (isClosed(subscription, new Date())) {
       throw new BadRequestError(BAD_REQUEST_ERRORS.SUBSCRIPTION_ALREADY_CLOSED);
     }
     if (!subscription.cancelAtPeriodEnd) {
@@ -1137,7 +1129,7 @@ export class SubscriptionService extends BaseService {
     }
 
     const now = new Date();
-    const isFree = subscription.plan.amount === 0;
+    const isFree = isExternalPlan(subscription.plan);
 
     await this.startScheduledPeriod(subscription, now);
     await this.makeRoomUntil(
@@ -1222,10 +1214,10 @@ export class SubscriptionService extends BaseService {
       );
     }
 
-    const isFree = this.isExternalPlan(subscription.plan);
+    const isFree = isExternalPlan(subscription.plan);
 
     await this.startScheduledPeriod(subscription);
-    if (isFree && this.isClosed(subscription)) {
+    if (isFree && isClosed(subscription, new Date())) {
       throw new BadRequestError(
         BAD_REQUEST_ERRORS.CANNOT_REACTIVATE_EXTERNAL_PLAN
       );
@@ -1476,7 +1468,7 @@ export class SubscriptionService extends BaseService {
     if (!subscription) throw new NotFoundError('Subscription');
     this.assertBelongsToCompany(subscription, requesterCompanyId);
 
-    if (this.isExternalPlan(subscription.plan)) {
+    if (isExternalPlan(subscription.plan)) {
       throw new BadRequestError(
         BAD_REQUEST_ERRORS.EXTERNAL_PLAN_CANNOT_FORCE_RENEWAL
       );
@@ -1658,7 +1650,7 @@ export class SubscriptionService extends BaseService {
     ) {
       throw new BadRequestError(BAD_REQUEST_ERRORS.CREDIT_ADJUSTMENT_UNLIMITED);
     }
-    if (this.isClosed(subscription)) {
+    if (isClosed(subscription, new Date())) {
       throw new BadRequestError(BAD_REQUEST_ERRORS.CREDIT_ADJUSTMENT_CLOSED);
     }
 
@@ -1914,7 +1906,7 @@ export class SubscriptionService extends BaseService {
     );
     for (const sub of endedSubscriptions) {
       await this.startScheduledPeriod(sub, now);
-      if (!this.isClosed(sub, now)) continue;
+      if (!isClosed(sub, now)) continue;
 
       this.applyCanceledTransition(sub, now, SubscriptionClosingReason.EXPIRED);
       this.appendHistory(
@@ -2006,12 +1998,12 @@ export class SubscriptionService extends BaseService {
    * Crea la suscripción desde cero, con o sin trial según el plan. Nada que
    * sustituir: lo que el miembro ya sostenga a otros planes sigue su curso.
    */
-  private async createSubscriptionFromScratch(
+  private async createFromScratch(
     user: User,
     plan: Plan,
     input: CreateSubscriptionInput,
     baseStart: Date
-  ): Promise<ServiceResponse> {
+  ): Promise<Subscription> {
     const customer = await this.customerService.getOrCreateCustomer(user);
     const billingCompanyId = this.resolveBillingCompanyId(
       plan,
@@ -2078,12 +2070,7 @@ export class SubscriptionService extends BaseService {
       await this.attemptCharge(subscription);
     }
 
-    return createServiceResponse(
-      201,
-      'Subscription created successfully',
-      true,
-      { subscription }
-    );
+    return subscription;
   }
 
   /**
@@ -2125,7 +2112,7 @@ export class SubscriptionService extends BaseService {
         quantity: input.quantity ?? 1,
         failedPaymentAttempts: 0,
         ...this.buildCreditSnapshot(plan),
-        // Misma regla TEMPORAL que createSubscriptionFromScratch: nace marcada
+        // Misma regla TEMPORAL que createFromScratch: nace marcada
         // para cancelarse al terminar su período; el CRON la pasará a CANCELED
         // cuando currentPeriodEnd venza. (Para packs, permanente: nunca renuevan.)
         cancelAtPeriodEnd: true,
@@ -2493,7 +2480,7 @@ export class SubscriptionService extends BaseService {
   private async attemptCharge(subscription: Subscription): Promise<void> {
     const now = moment().startOf('day').toDate();
 
-    if (subscription.plan.amount === 0) {
+    if (isExternalPlan(subscription.plan)) {
       subscription.status = SubscriptionStatus.ACTIVE;
       // Endurecemos el guard: no reescribimos las fechas a hoy salvo que el
       // período empiece HOY a las 00:00; un bono que releva a otro empieza a la
@@ -2719,17 +2706,6 @@ export class SubscriptionService extends BaseService {
     subscription.cancelAtPeriodEnd = false;
   }
 
-  /**
-   * Cerrada ⇒ CANCELED o periodo ya vencido (ver ADR 0004). Sobre una
-   * suscripción cerrada no se tocan los créditos.
-   */
-  private isClosed(subscription: Subscription, now = new Date()): boolean {
-    return (
-      subscription.status === SubscriptionStatus.CANCELED ||
-      (!!subscription.currentPeriodEnd && subscription.currentPeriodEnd <= now)
-    );
-  }
-
   private appendHistory(
     subscription: Subscription,
     event: string,
@@ -2819,7 +2795,7 @@ export class SubscriptionService extends BaseService {
     const start = moment(startDate);
     const today = moment();
 
-    if (plan.amount > 0) {
+    if (!isExternalPlan(plan)) {
       if (!start.isSame(today, 'day')) {
         throw new BadRequestError(
           BAD_REQUEST_ERRORS.PAID_PLAN_MUST_START_TODAY
@@ -2979,11 +2955,6 @@ export class SubscriptionService extends BaseService {
       isDefault: true,
       status: PaymentMethodStatus.ACTIVE,
     });
-  }
-
-  /** **External Plan**: la plataforma no lo cobra. */
-  private isExternalPlan(plan: Plan): boolean {
-    return plan.amount === 0;
   }
 
   /** Un plan es Session Pack si tiene un nº finito de créditos. */

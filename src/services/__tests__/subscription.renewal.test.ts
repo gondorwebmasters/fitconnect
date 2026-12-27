@@ -9,6 +9,7 @@ import {
 import { SubscriptionPeriod } from '../../entities/SubscriptionPeriod';
 import { User } from '../../entities/User';
 import { subscriptionResolvers } from '../../graphql/resolvers/subscription.resolver';
+import { matchesFilter } from '../../test-utils/matches-filter';
 import {
   BAD_REQUEST_ERRORS,
   CONFLICT_ERRORS,
@@ -24,40 +25,6 @@ jest.mock('../notification.service', () => ({
     sendToUser: mockSendToUser,
   })),
 }));
-
-/** Evalúa el subconjunto de filtros de MikroORM que usan estos servicios. */
-function matches(value: any, condition: any): boolean {
-  if (condition instanceof Date) {
-    return value?.getTime() === condition.getTime();
-  }
-  if (condition === null || typeof condition !== 'object') {
-    return value === condition || value?.id === condition;
-  }
-  if (condition.id !== undefined && typeof condition.id === 'string') {
-    return (value?.id ?? value) === condition.id;
-  }
-  return Object.entries(condition).every(([key, expected]: [string, any]) => {
-    switch (key) {
-      case '$or':
-        return expected.some((option: any) => matches(value, option));
-      case '$some':
-        return value.getItems().some((item: any) => matches(item, expected));
-      case '$in':
-        return expected.includes(value);
-      case '$ne':
-        return value !== expected;
-      case '$gt':
-        return !!value && value > expected;
-      case '$gte':
-        return !!value && value >= expected;
-      case '$lte':
-        return !!value && value <= expected;
-      default:
-        if (key.startsWith('$')) throw new Error(`Unsupported operator ${key}`);
-        return matches(value?.[key], expected);
-    }
-  });
-}
 
 /**
  * **Renewal** de un **External Plan** sobre la misma suscripción (ADR 0007).
@@ -192,13 +159,13 @@ describe('SubscriptionService — renewing at the end of the last period', () =>
         if (entity === User) return user;
         if (entity === Plan) return plan;
         if (entity === Subscription) {
-          return subscriptions.find(s => matches(s, where)) ?? null;
+          return subscriptions.find(s => matchesFilter(s, where)) ?? null;
         }
         return null;
       }),
       find: jest.fn(async (entity: any, where: any) => {
         if (entity === Subscription) {
-          return subscriptions.filter(s => matches(s, where));
+          return subscriptions.filter(s => matchesFilter(s, where));
         }
         if (entity === SubscriptionPeriod) {
           return collectionOf(where.subscription).getItems();

@@ -8,6 +8,7 @@ import {
   SubscriptionPeriod,
   SubscriptionPeriodOrigin,
 } from '../entities/SubscriptionPeriod';
+import { isExternalPlan } from '../utils/plan.util';
 
 import { BaseService } from './base.service';
 
@@ -400,7 +401,7 @@ export class SubscriptionPeriodService extends BaseService {
       // El fin se ha recalculado entero: anular lo programado no trae de vuelta
       // el del plan anterior.
       period.originalEnd =
-        wasTrimmed && newPlan.amount === 0 ? period.periodEnd : undefined;
+        wasTrimmed && isExternalPlan(newPlan) ? period.periodEnd : undefined;
       // Si ya lo pagó una factura es dinero cobrado: estimarlo además lo
       // contaría dos veces.
       period.referencePrice = period.invoice
@@ -410,7 +411,7 @@ export class SubscriptionPeriodService extends BaseService {
 
     const next = await this.realignScheduledPeriod(subscription);
     if (!next) return;
-    if (newPlan.amount === 0) {
+    if (isExternalPlan(newPlan)) {
       next.referencePrice = this.referencePriceOf(newPlan);
     } else {
       this.em.remove(next);
@@ -537,7 +538,7 @@ export class SubscriptionPeriodService extends BaseService {
   private awaitsPayment(subscription: Subscription): boolean {
     return (
       subscription.status === SubscriptionStatus.INCOMPLETE &&
-      subscription.plan.amount !== 0
+      !isExternalPlan(subscription.plan)
     );
   }
 
@@ -661,7 +662,7 @@ export class SubscriptionPeriodService extends BaseService {
 
   /** **Reference Price** vigente del plan; solo los **External Plans** tienen. */
   private referencePriceOf(plan: Plan): number | undefined {
-    if (plan.amount !== 0) return undefined;
+    if (!isExternalPlan(plan)) return undefined;
 
     const price = Number.parseFloat(plan.metadata?.price);
     return Number.isFinite(price) && price >= 0 ? Math.round(price) : undefined;

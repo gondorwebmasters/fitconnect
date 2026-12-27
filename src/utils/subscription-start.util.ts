@@ -6,6 +6,8 @@ import {
   SubscriptionStatus,
 } from '../entities/Subscription';
 
+import { isExternalPlan } from './plan.util';
+
 /**
  * Qué significa asignar un plan en una fecha, dada la última suscripción del
  * miembro a ese mismo plan (ADR 0007, decisión 2). X es el fin de su periodo.
@@ -37,7 +39,7 @@ export function isOpen(subscription: Pick<Subscription, 'status'>): boolean {
 export function isStillLive(subscription: Subscription, now: Date): boolean {
   if (!isOpen(subscription)) return false;
 
-  return subscription.plan.amount > 0 || !isPeriodOver(subscription, now);
+  return !isExternalPlan(subscription.plan) || !isPeriodOver(subscription, now);
 }
 
 /**
@@ -58,6 +60,14 @@ export function isRenewable(subscription: Subscription): boolean {
 function isPeriodOver(subscription: Subscription, now: Date): boolean {
   const { currentPeriodEnd: end } = subscription;
   return !!end && end <= now;
+}
+
+/** Cerrada ⇒ `CANCELED` o periodo ya vencido (ver ADR 0004). */
+export function isClosed(subscription: Subscription, now: Date): boolean {
+  return (
+    subscription.status === SubscriptionStatus.CANCELED ||
+    isPeriodOver(subscription, now)
+  );
 }
 
 /**
@@ -96,7 +106,9 @@ export function mayTrimAt(
   current: Subscription,
   now: Date
 ): boolean {
-  return current.plan.amount === 0 && !moment(requested).isBefore(now, 'day');
+  return (
+    isExternalPlan(current.plan) && !moment(requested).isBefore(now, 'day')
+  );
 }
 
 /** ¿Le quedaría al periodo en curso al menos un día si acabara en `end`? */
@@ -128,7 +140,7 @@ export function classifyStart(
   if (!last || !lastEnd) return startsOnItsOwn;
 
   const live = isStillLive(last, now);
-  if (last.plan.amount > 0) {
+  if (!isExternalPlan(last.plan)) {
     return live ? { kind: 'overlap', subscription: last } : startsOnItsOwn;
   }
   if (!live && !isLapsed(last, now)) return startsOnItsOwn;
