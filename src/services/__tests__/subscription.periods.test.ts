@@ -406,16 +406,112 @@ describe('SubscriptionService — Subscription Periods left by each operation', 
       expect(periods()[1].invoice).toBe('inv-2');
     });
 
-    it('resuming closes the previous period where the new one starts', async () => {
+    it('resuming an External Plan goes on with the same period', async () => {
       given({ status: SubscriptionStatus.PAUSED });
+
+      await service.resumeSubscription('sub-1');
+
+      expect(periods()).toEqual([
+        {
+          start: START,
+          end: new Date(2026, 3, 10, 15, 30),
+          origin: 'signup',
+          referencePrice: 3000,
+          invoice: null,
+        },
+      ]);
+      // El acceso que da reanudar no cambia: uno completo desde ahora.
+      expect(subscription).toMatchObject({
+        currentPeriodStart: NOW,
+        currentPeriodEnd: new Date(2026, 3, 10, 15, 30),
+      });
+    });
+
+    it('pausing again after resuming adds no period either', async () => {
+      given({ status: SubscriptionStatus.PAUSED });
+      await service.resumeSubscription('sub-1');
+      const later = new Date(2026, 2, 25, 9);
+      jest.setSystemTime(later.getTime());
+
+      await service.pauseSubscription('sub-1');
+      await service.resumeSubscription('sub-1');
+
+      expect(periods()).toMatchObject([
+        { start: START, end: new Date(2026, 3, 25, 9) },
+      ]);
+    });
+
+    it('resuming a charged plan opens another period, as before', async () => {
+      given({ status: SubscriptionStatus.PAUSED, plan: paidPlan });
 
       await service.resumeSubscription('sub-1');
 
       expect(periods()).toMatchObject([
         { start: START, end: NOW, origin: 'signup' },
-        { start: NOW, origin: 'renewal', referencePrice: 3000 },
+        { start: NOW, origin: 'renewal', referencePrice: null },
       ]);
       expectLastPeriodMatchesSubscription();
+    });
+
+    describe('what is done after resuming applies to that same period', () => {
+      const RESUMED_END = new Date(2026, 3, 10, 15, 30);
+
+      beforeEach(async () => {
+        given({ status: SubscriptionStatus.PAUSED });
+        await service.resumeSubscription('sub-1');
+        jest.setSystemTime(new Date(2026, 2, 20, 12).getTime());
+      });
+
+      /** El acceso desde que se reanudó; el periodo, desde que empezó. */
+      const expectSamePeriodUntil = (end: Date) => {
+        expect(subscription.currentPeriodStart).toEqual(NOW);
+        expect(subscription.currentPeriodEnd).toEqual(end);
+        expect(periods()).toMatchObject([{ start: START, end }]);
+      };
+
+      it('extending', async () => {
+        await service.extendPeriod('sub-1', 5, 'admin-1', 'gym closed');
+
+        expectSamePeriodUntil(new Date(2026, 3, 15, 15, 30));
+      });
+
+      it('changing plan', async () => {
+        targetPlan = {
+          ...externalPlan,
+          id: 'plan-yearly',
+          interval: PlanInterval.YEAR,
+          metadata: { price: 30000 },
+        };
+
+        await service.changePlan({
+          subscriptionId: 'sub-1',
+          newPlanId: 'plan-yearly',
+        });
+
+        expectSamePeriodUntil(new Date(2027, 2, 10, 15, 30));
+        expect(periods()[0].referencePrice).toBe(30000);
+      });
+
+      it('a Radical Cancellation', async () => {
+        await service.radicalCancelSubscription(
+          { subscriptionId: 'sub-1', reason: 'fraud' },
+          'admin-1'
+        );
+
+        expectSamePeriodUntil(new Date(2026, 2, 20, 12));
+      });
+
+      it('an administrator setting it active again', async () => {
+        await service.adminOverride({
+          subscriptionId: 'sub-1',
+          status: SubscriptionStatus.ACTIVE,
+          resetFailedAttempts: true,
+          reason: 'check',
+          adminId: 'admin-1',
+        });
+
+        expectSamePeriodUntil(RESUMED_END);
+      });
     });
 
     it('resuming the same day it started does not count twice', async () => {
@@ -427,8 +523,9 @@ describe('SubscriptionService — Subscription Periods left by each operation', 
 
       await service.resumeSubscription('sub-1');
 
-      expect(periods()).toHaveLength(1);
-      expectLastPeriodMatchesSubscription();
+      expect(periods()).toMatchObject([
+        { start: TODAY, end: subscription.currentPeriodEnd },
+      ]);
     });
 
     it('an administrator activating an unpaid signup records its period', async () => {

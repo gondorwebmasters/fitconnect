@@ -1076,8 +1076,7 @@ describe('SubscriptionService — renewing at the end of the last period', () =>
 
       const resumedEnd = new Date(2026, 3, 10, 15, 30);
       expect(periodsOf(held)).toEqual([
-        [START, NOW],
-        [NOW, resumedEnd],
+        [START, resumedEnd],
         [resumedEnd, new Date(2026, 4, 10, 15, 30)],
       ]);
     });
@@ -1516,6 +1515,27 @@ describe('SubscriptionService — renewing at the end of the last period', () =>
           'Tu periodo actual vuelve a acabar el 20/03/2026.'
         );
       });
+    });
+
+    it('works on a resumed subscription, and so does undoing it', async () => {
+      const held = hold();
+      await service.pauseSubscription(held.id);
+      await service.resumeSubscription(held.id);
+      const resumedEnd = new Date(2026, 3, 10, 15, 30);
+      expect(periodsOf(held)).toEqual([[START, resumedEnd]]);
+
+      await assignTrimming(D);
+
+      expect(held.currentPeriodStart).toEqual(NOW);
+      expect(periodsOf(held)).toEqual([
+        [START, D],
+        [D, D_PLUS_MONTH],
+      ]);
+
+      await service.annulScheduledPeriod(held.id, 'admin-1');
+
+      expect(held.currentPeriodEnd).toEqual(resumedEnd);
+      expect(periodsOf(held)).toEqual([[START, resumedEnd]]);
     });
 
     describe('changing a trimmed period', () => {

@@ -1110,7 +1110,8 @@ export class SubscriptionService extends BaseService {
   }
 
   /**
-   * Reanuda una suscripción pausada.
+   * Reanuda una suscripción pausada, con un acceso completo desde ahora. En un
+   * External Plan no cuenta como otro periodo: sigue siendo el que se pausó.
    * Recalcula nextBillingDate a partir de hoy y cobra inmediatamente
    * si el período actual ya ha vencido.
    */
@@ -1140,7 +1141,7 @@ export class SubscriptionService extends BaseService {
       now
     );
     subscription.status = SubscriptionStatus.ACTIVE;
-    await this.periods.startPeriod(subscription, now);
+    await this.periods.resumePeriod(subscription, now);
     subscription.failedPaymentAttempts = 0;
 
     this.appendHistory(

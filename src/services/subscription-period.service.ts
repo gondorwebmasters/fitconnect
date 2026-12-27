@@ -160,6 +160,31 @@ export class SubscriptionPeriodService extends BaseService {
   }
 
   /**
+   * Reanuda una suscripción en pausa: un acceso completo desde `now`. En un
+   * **External Plan** es el mismo periodo, que se alarga: nadie ha concedido
+   * otro, ni hay otro **Reference Price** que estimar.
+   */
+  public async resumePeriod(
+    subscription: Subscription,
+    now: Date
+  ): Promise<void> {
+    const period = isExternalPlan(subscription.plan)
+      ? await this.findCurrentPeriod(subscription)
+      : undefined;
+    if (!period) return this.startPeriod(subscription, now);
+
+    const wasTrimmed = !!(await this.findTrimmedPeriod(subscription, now));
+    this.setPeriod(
+      subscription,
+      now,
+      this.calculatePeriodEnd(now, subscription.plan)
+    );
+    period.periodEnd = subscription.currentPeriodEnd!;
+    period.originalEnd = wasTrimmed ? period.periodEnd : undefined;
+    await this.realignScheduledPeriod(subscription);
+  }
+
+  /**
    * **Renewal**: añade el periodo que sigue al último, desde el mismo instante
    * en que ese acaba. Si ya ha llegado pasa a ser el periodo en curso; si no,
    * queda programado y las fechas de la suscripción no cambian.
@@ -239,8 +264,7 @@ export class SubscriptionPeriodService extends BaseService {
       (await this.recordStartedPeriod(subscription));
 
     period.originalEnd = subscription.currentPeriodEnd;
-    this.setPeriod(subscription, period.periodStart, end);
-    this.copyDates(subscription, period);
+    this.setCurrentEnd(subscription, period, end);
   }
 
   /**
@@ -269,8 +293,7 @@ export class SubscriptionPeriodService extends BaseService {
     const trimmed = await this.findTrimmedPeriod(subscription, now);
     if (!trimmed) return false;
 
-    this.setPeriod(subscription, trimmed.periodStart, trimmed.originalEnd!);
-    this.copyDates(subscription, trimmed);
+    this.setCurrentEnd(subscription, trimmed, trimmed.originalEnd!);
     trimmed.originalEnd = undefined;
     return true;
   }
@@ -400,7 +423,7 @@ export class SubscriptionPeriodService extends BaseService {
     subscription.nextBillingDate = subscription.currentPeriodEnd;
 
     if (period) {
-      this.copyDates(subscription, period);
+      period.periodEnd = subscription.currentPeriodEnd;
       // El fin se ha recalculado entero: anular lo programado no trae de vuelta
       // el del plan anterior.
       period.originalEnd =
@@ -471,14 +494,14 @@ export class SubscriptionPeriodService extends BaseService {
    * dio acceso, así que deja de constar.
    */
   public async cutPeriod(subscription: Subscription, now: Date): Promise<void> {
-    const start = subscription.currentPeriodStart?.getTime();
+    const current = await this.findCurrentPeriod(subscription);
     const periods = await this.findPeriods(subscription);
 
     subscription.currentPeriodEnd = now;
     for (const period of periods) {
       if (period.periodStart > now) {
         this.em.remove(period);
-      } else if (period.periodStart?.getTime() === start) {
+      } else if (period === current) {
         period.periodEnd = now;
         period.originalEnd = undefined;
       }
@@ -532,6 +555,16 @@ export class SubscriptionPeriodService extends BaseService {
     subscription.currentPeriodStart = start;
     subscription.currentPeriodEnd = end;
     subscription.nextBillingDate = end;
+  }
+
+  /** Otro fin para el periodo en curso, que sigue empezando cuando empezó. */
+  private setCurrentEnd(
+    subscription: Subscription,
+    period: SubscriptionPeriod,
+    end: Date
+  ): void {
+    this.setPeriod(subscription, subscription.currentPeriodStart!, end);
+    period.periodEnd = end;
   }
 
   /**
@@ -627,15 +660,23 @@ export class SubscriptionPeriodService extends BaseService {
     period.periodEnd = subscription.currentPeriodEnd!;
   }
 
-  /** El periodo que describen ahora las fechas de la suscripción. */
+  /**
+   * El periodo que describen ahora las fechas de la suscripción.
+   *
+   * @remarks Empieza cuando ellas, salvo tras reanudar un **External Plan**: el
+   * acceso vuelve a contar desde ese día, dentro del mismo periodo.
+   */
   private async findCurrentPeriod(
     subscription: Subscription
   ): Promise<SubscriptionPeriod | undefined> {
-    const start = subscription.currentPeriodStart?.getTime();
-    if (start === undefined) return undefined;
+    const { currentPeriodStart: start } = subscription;
+    if (!start) return undefined;
 
     const periods = await this.findPeriods(subscription);
-    return periods.find(p => p.periodStart?.getTime() === start);
+    return (
+      periods.find(p => p.periodStart?.getTime() === start.getTime()) ??
+      periods.filter(p => p.periodStart < start && p.periodEnd > start).at(-1)
+    );
   }
 
   /** El periodo en curso, si está recortado y el recorte aún no ha llegado. */
