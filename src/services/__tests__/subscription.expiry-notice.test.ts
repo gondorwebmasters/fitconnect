@@ -29,7 +29,12 @@ describe('SubscriptionService — expiry notice', () => {
   /** Sin acceso desde las 00:00 del 28: el último día es el 27. */
   const END = at('2026-12-28T00:00:00.000');
 
-  const PLAN: any = { id: 'plan-1', name: 'Cuota mensual', amount: 0 };
+  const PLAN: any = {
+    id: 'plan-1',
+    name: 'Cuota mensual',
+    amount: 0,
+    company: { id: 'comp-1' },
+  };
 
   let service: SubscriptionService;
   let held: any[];
@@ -134,6 +139,17 @@ describe('SubscriptionService — expiry notice', () => {
     held = [
       subscription({
         plan: { ...PLAN, amount: 5000 },
+        cancelAtPeriodEnd: false,
+      }),
+    ];
+
+    expect(await service.notifyExpiringSubscriptions()).toBe(0);
+  });
+
+  it('leaves out a global plan that does not close by itself', async () => {
+    held = [
+      subscription({
+        plan: { ...PLAN, company: null },
         cancelAtPeriodEnd: false,
       }),
     ];

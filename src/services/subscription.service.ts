@@ -74,9 +74,16 @@ import { TransactionService } from './transaction.service';
 /**
  * Las que se cierran al acabar su periodo, en vez de renovarse solas. Lo usan
  * el cierre y el aviso previo: no se avisa de un fin que no va a llegar.
+ *
+ * @remarks Un plan global (sin empresa) es el que da a un gimnasio sus permisos
+ * de administración, y solo cuentan mientras esa suscripción esté activa:
+ * cerrarla sin que nadie lo haya pedido dejaría al gimnasio sin administrador.
  */
 const ENDS_WITH_ITS_PERIOD = {
-  $or: [{ cancelAtPeriodEnd: true }, { plan: { amount: 0 } }],
+  $or: [
+    { cancelAtPeriodEnd: true },
+    { plan: { amount: 0, company: { $ne: null } } },
+  ],
 };
 
 // ─────────────────────────────────────────────
@@ -2062,7 +2069,8 @@ export class SubscriptionService extends BaseService {
    * Punto de entrada del CRON de billing — ejecutar una vez al día (02:00 UTC).
    *
    * @remarks Un **External Plan** se cierra siempre al acabar su periodo, diga
-   * lo que diga `cancelAtPeriodEnd`, y nunca llega a los pasos que abren uno
+   * lo que diga `cancelAtPeriodEnd` (salvo el de un plan global, que solo se
+   * cierra si lo tiene marcado), y nunca llega a los pasos que abren uno
    * nuevo (fin de trial y renovación): solo un administrador lo renueva. Si lo
    * ha hecho, el periodo programado pasa a ser el periodo en curso.
    */

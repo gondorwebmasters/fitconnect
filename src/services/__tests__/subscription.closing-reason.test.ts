@@ -30,6 +30,7 @@ describe('SubscriptionService — why a subscription ended', () => {
     id: 'plan-external',
     name: 'Cash membership',
     amount: 0,
+    company: { id: 'comp-1' },
     currency: 'eur',
     interval: PlanInterval.MONTH,
     intervalCount: 1,
@@ -275,6 +276,28 @@ describe('SubscriptionService — why a subscription ended', () => {
         expect(subscription.currentPeriodEnd).toEqual(ENDED);
       }
     );
+  });
+
+  describe('a global plan, which grants a gym its administration', () => {
+    const GLOBAL_PLAN = { ...EXTERNAL_PLAN, company: null };
+
+    it('stays active past its period, untouched', async () => {
+      hold({ plan: GLOBAL_PLAN, cancelAtPeriodEnd: false });
+
+      await service.processBillingCycle();
+
+      expect(subscription.status).toBe(SubscriptionStatus.ACTIVE);
+      expect(subscription.currentPeriodEnd).toEqual(ENDED);
+      expect(historyEvents()).toEqual([]);
+    });
+
+    it('closes when its cancellation was scheduled', async () => {
+      hold({ plan: GLOBAL_PLAN, cancelAtPeriodEnd: true });
+
+      await service.processBillingCycle();
+
+      expect(subscription.status).toBe(SubscriptionStatus.CANCELED);
+    });
   });
 
   it('still renews a platform-charged plan that is due', async () => {

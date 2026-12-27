@@ -143,6 +143,8 @@ Rows from before that ADR may break it: an immediate cancellation used to leave 
 - `RADICAL_CANCELLATION` — an administrator cut it short.
 - `ANNULLED` — a **Future Subscription** that never started, whether an administrator cancelled it or another assignment replaced it: it never granted access.
 
-An **External Plan** always closes when its period ends, whatever `cancelAtPeriodEnd` says, unless an administrator has scheduled a **Renewal**, in which case the CRON moves it on to that period. The CRON never renews it by itself nor turns its trial into a period, `forceRenewal` is refused, and so is `reactivateSubscription` once it is closed.
+An **External Plan** always closes when its period ends, whatever `cancelAtPeriodEnd` says, unless an administrator has scheduled a **Renewal**, in which case the CRON moves it on to that period. The CRON never renews it by itself nor turns its trial into a period, `forceRenewal` is refused, and so is `reactivateSubscription` once it is closed. The exception is a **global** plan (no company): it is what grants a gym its administration, which only counts while that subscription is active, so past its period it stays active unless `cancelAtPeriodEnd` is set.
+
+The day before the last day of access the member is told by push and email, unless a scheduled period or a **Future Subscription** to the same plan follows, or the subscription does not close by itself. The end is exclusive: ending on the 28th at 00:00 makes the 27th the last day.
 
 `adminOverride` can no longer transition to `CANCELED`. The old "replace a recently-cancelled subscription with a pending period" path (`findRecentCanceledWithPendingPeriod` / `replaceCanceledSubscription`, "Vertiente 3") — plus the caller-less `replaceSubscription` machinery — was provably dead once the invariant held and has been deleted. See [ADR 0003](./docs/adr/0003-deferred-only-cancellation.md).
