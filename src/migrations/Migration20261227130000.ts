@@ -8,8 +8,10 @@ import { Migration } from '@mikro-orm/migrations';
  *
  * Las ya cerradas lo reciben de su historial: manda el último cierre anotado,
  * porque una suscripción pudo reactivarse y volver a cerrarse. Las que no
- * tienen un cierre radical vencieron. Una anulada antes de empezar se reconoce
- * por sus fechas: su inicio es posterior a su fin.
+ * tienen un cierre radical vencieron, salvo que terminaran antes que su
+ * periodo: la cancelación inmediata de antes del ADR 0003 anotaba `canceled` y
+ * no recortaba el fin, pero también las cortó alguien. Una anulada antes de
+ * empezar se reconoce por sus fechas: su inicio es posterior a su fin.
  */
 export class Migration20261227130000 extends Migration {
   override async up(): Promise<void> {
@@ -18,6 +20,8 @@ export class Migration20261227130000 extends Migration {
     );
     this.addSql(`
       update "subscription" set "closing_reason" = case
+        when "current_period_start" > "ended_at" then 'annulled'
+        when "current_period_end" > "ended_at" then 'radical_cancellation'
         when (
           select "entry"."value"->>'event'
           from jsonb_array_elements(
@@ -27,9 +31,8 @@ export class Migration20261227130000 extends Migration {
           where "entry"."value"->>'event' in ('radical_canceled', 'canceled')
           order by "entry"."position" desc
           limit 1
-        ) is distinct from 'radical_canceled' then 'expired'
-        when "current_period_start" > "ended_at" then 'annulled'
-        else 'radical_cancellation'
+        ) = 'radical_canceled' then 'radical_cancellation'
+        else 'expired'
       end
       where "status" = 'canceled';
     `);

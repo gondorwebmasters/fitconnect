@@ -38,21 +38,29 @@ describe('Migration20261227130000 — records why a subscription ended', () => {
     expect(backfill).toContain(`order by "entry"."position" desc limit 1`);
   });
 
+  it('should tell an annulled future by its dates, before anything else', async () => {
+    await migration.up();
+
+    expect(queries()[1]).toContain(
+      `set "closing_reason" = case when "current_period_start" > "ended_at" then 'annulled'`
+    );
+  });
+
+  it('should treat one that ended before its period did as cut on purpose', async () => {
+    await migration.up();
+
+    expect(queries()[1]).toContain(
+      `when "current_period_end" > "ended_at" then 'radical_cancellation'`
+    );
+  });
+
   it('should treat a missing radical cancellation, or history, as an expiry', async () => {
     await migration.up();
 
     const backfill = queries()[1];
     expect(backfill).toContain(`else '[]'::jsonb end`);
     expect(backfill).toContain(
-      `is distinct from 'radical_canceled' then 'expired'`
-    );
-  });
-
-  it('should tell an annulled future from a radical cancellation by its dates', async () => {
-    await migration.up();
-
-    expect(queries()[1]).toContain(
-      `when "current_period_start" > "ended_at" then 'annulled' else 'radical_cancellation'`
+      `= 'radical_canceled' then 'radical_cancellation' else 'expired' end`
     );
   });
 
