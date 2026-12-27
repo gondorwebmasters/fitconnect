@@ -286,6 +286,8 @@ type Plan {
     metadata: JSON
     """Restricted Schedule: cuantos horarios exigen este plan. Informativo — archivar el plan nunca se bloquea por esto ni retira la restriccion (ADR 0005); sirve para avisar al administrador antes de que confirme."""
     requiredBySchedules: PlanScheduleRequirement!
+    """No pertenece a ninguna empresa: es el que da a un gimnasio sus permisos de administracion. A diferencia de un External Plan de un gimnasio, su suscripcion solo se cierra al acabar el periodo si tiene cancelAtPeriodEnd, asi que ahi deshacer la cancelacion si tiene efecto."""
+    isGlobal: Boolean!
 }
 
 """Horarios que exigen un plan. scheduleCount cuenta solo los horarios futuros no cancelados; scheduleProgrammedCount, las plantillas semanales que seguirian sembrando la restriccion."""
