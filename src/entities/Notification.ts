@@ -14,7 +14,7 @@ export class Notification extends BaseEntity {
   @Property({ type: t.string })
   title!: string;
 
-  @Property({ type: t.string })
+  @Property({ type: t.text })
   message!: string;
 
   @Property({ type: t.string, nullable: true })

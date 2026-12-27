@@ -1,12 +1,25 @@
 import { EntityManager } from '@mikro-orm/core';
 
 import { Notification } from '../entities/Notification';
+import { PushToken } from '../entities/PushToken';
 import { User } from '../entities/User';
 import { PushNotificationData } from '../types/common.type';
 import { NotificationType } from '../types/enums';
-import { sendPushNotification } from '../utils/notification.util';
+import {
+  PushDataByToken,
+  sendPushNotifications,
+} from '../utils/notification.util';
 
 import { BaseService } from './base.service';
+
+export interface BulkSendOptions {
+  /**
+   * Si es true, el envío push no se espera: el método vuelve en cuanto las
+   * notificaciones están guardadas y los push siguen en segundo plano. Para
+   * envíos masivos lanzados desde una petición HTTP (evita timeouts).
+   */
+  background?: boolean;
+}
 
 /**
  * Notification Service - Handles in-app and push notifications
@@ -75,13 +88,11 @@ export class NotificationService extends BaseService {
 
     // Send push notification if user has tokens
     if (user.pushTokens && user.pushTokens.length > 0) {
-      const tokens = user.pushTokens.getItems();
-      await this.sendToTokens(
-        tokens.map(t => t.token),
-        title,
-        body,
-        data
+      const tokens = user.pushTokens.getItems().map(t => t.token);
+      const dataByToken: PushDataByToken = new Map(
+        tokens.map(token => [token, { notificationId: notification.id }])
       );
+      await this.sendToTokens(tokens, title, body, data, dataByToken);
     }
   }
 
@@ -93,8 +104,9 @@ export class NotificationService extends BaseService {
     title: string,
     body: string,
     data?: PushNotificationData,
-    companyId?: string | null
-  ): Promise<void> {
+    companyId?: string | null,
+    options: BulkSendOptions = {}
+  ): Promise<number> {
     let targetUserIds = userIds;
     if (this.isDev) {
       targetUserIds = [this.testUserId];
@@ -110,7 +122,7 @@ export class NotificationService extends BaseService {
       console.warn(
         `[NotificationService] Test user with ID '${this.testUserId}' not found in development mode.`
       );
-      return;
+      return 0;
     }
 
     let notificationType = NotificationType.INFO;
@@ -123,7 +135,8 @@ export class NotificationService extends BaseService {
       }
     }
 
-    // Persist to database
+    // Persist to database (one row per user: its id travels in that user's push)
+    const notificationIdByUser = new Map<string, string>();
     for (const user of users) {
       const notification = this.em.create(Notification, {
         user: user.id,
@@ -135,11 +148,20 @@ export class NotificationService extends BaseService {
         read: false,
       });
       this.em.persist(notification);
+      notificationIdByUser.set(user.id, notification.id);
     }
     await this.em.flush();
 
     // Send push notifications
-    await this.sendToUserEntities(users, title, body, data);
+    await this.dispatchPush(
+      users,
+      title,
+      body,
+      data,
+      options,
+      notificationIdByUser
+    );
+    return users.length;
   }
 
   /**
@@ -150,8 +172,9 @@ export class NotificationService extends BaseService {
     body: string,
     data?: PushNotificationData,
     excludeUserId?: string,
-    companyId?: string | null
-  ): Promise<void> {
+    companyId?: string | null,
+    options: BulkSendOptions = {}
+  ): Promise<number> {
     let users: User[];
 
     if (this.isDev) {
@@ -164,7 +187,7 @@ export class NotificationService extends BaseService {
         console.warn(
           `[NotificationService] Test user with ID '${this.testUserId}' not found in development mode.`
         );
-        return;
+        return 0;
       }
       users = [testUser];
     } else {
@@ -192,7 +215,8 @@ export class NotificationService extends BaseService {
       }
     }
 
-    // Persist to database
+    // Persist to database (one row per user: its id travels in that user's push)
+    const notificationIdByUser = new Map<string, string>();
     for (const user of users) {
       const notification = this.em.create(Notification, {
         user: user.id,
@@ -204,11 +228,20 @@ export class NotificationService extends BaseService {
         read: false,
       });
       this.em.persist(notification);
+      notificationIdByUser.set(user.id, notification.id);
     }
     await this.em.flush();
 
     // Send push notifications
-    await this.sendToUserEntities(users, title, body, data);
+    await this.dispatchPush(
+      users,
+      title,
+      body,
+      data,
+      options,
+      notificationIdByUser
+    );
+    return users.length;
   }
 
   /**
@@ -256,6 +289,26 @@ export class NotificationService extends BaseService {
   /**
    * Mark a notification as read
    */
+  /**
+   * Returns one notification of the user (ownership enforced by the filter), with its company.
+   */
+  public async getUserNotification(
+    notificationId: string,
+    userId: string
+  ): Promise<Notification> {
+    const notification = await this.em.findOne(
+      Notification,
+      { id: notificationId, user: userId },
+      { populate: ['company', 'user'] }
+    );
+
+    if (!notification) {
+      throw new Error('Notification not found');
+    }
+
+    return notification;
+  }
+
   public async markAsRead(
     notificationId: string,
     userId: string
@@ -305,36 +358,75 @@ export class NotificationService extends BaseService {
   }
 
   /**
-   * Helper: Send notification to user entities
+   * Helper: envía los push a los usuarios, esperando o en segundo plano.
+   * Los tokens se extraen antes para no tocar el EntityManager de la
+   * petición una vez respondida.
    */
-  private async sendToUserEntities(
+  private async dispatchPush(
     users: User[],
     title: string,
     body: string,
-    data?: PushNotificationData
+    data: PushNotificationData | undefined,
+    options: BulkSendOptions,
+    notificationIdByUser?: Map<string, string>
   ): Promise<void> {
+    const tokens: string[] = [];
+    const dataByToken: PushDataByToken = new Map();
     for (const user of users) {
-      if (user.pushTokens && user.pushTokens.length > 0) {
-        const tokens = user.pushTokens.getItems().map(t => t.token);
-        await this.sendToTokens(tokens, title, body, data);
+      if (!user.pushTokens?.isInitialized()) continue;
+      const notificationId = notificationIdByUser?.get(user.id);
+      for (const { token } of user.pushTokens.getItems()) {
+        tokens.push(token);
+        if (notificationId) dataByToken.set(token, { notificationId });
       }
     }
+    const sending = this.sendToTokens(tokens, title, body, data, dataByToken);
+
+    if (options.background) {
+      sending.catch(error =>
+        console.error('[NotificationService] Background push failed:', error)
+      );
+      return;
+    }
+    await sending;
   }
 
   /**
-   * Helper: Send to specific tokens
+   * Helper: envía a los tokens por lotes y borra los que Expo da por
+   * desregistrados (app desinstalada, token caducado).
    */
   private async sendToTokens(
     tokens: string[],
     title: string,
     body: string,
-    data?: PushNotificationData
+    data?: PushNotificationData,
+    dataByToken?: PushDataByToken
   ): Promise<void> {
-    for (const token of tokens) {
+    if (tokens.length === 0) return;
+
+    const result = await sendPushNotifications(
+      tokens,
+      title,
+      body,
+      data,
+      dataByToken
+    );
+    if (result.failed > 0) {
+      console.warn(
+        `[NotificationService] Push: ${result.sent} enviados, ${result.failed} fallidos (${result.invalidTokens.length} tokens inválidos)`
+      );
+    }
+
+    if (result.invalidTokens.length > 0) {
       try {
-        await sendPushNotification(token, title, body, data);
+        await this.em
+          .fork()
+          .nativeDelete(PushToken, { token: { $in: result.invalidTokens } });
       } catch (error) {
-        console.error(`Failed to send notification to token ${token}:`, error);
+        console.error(
+          '[NotificationService] Could not remove invalid push tokens:',
+          error
+        );
       }
     }
   }
