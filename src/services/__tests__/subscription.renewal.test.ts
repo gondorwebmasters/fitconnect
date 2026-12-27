@@ -18,9 +18,10 @@ import { EntitlementService } from '../entitlement.service';
 import { PermissionService } from '../permission.service';
 import { SubscriptionService } from '../subscription.service';
 
+const mockSendToUser = jest.fn();
 jest.mock('../notification.service', () => ({
   NotificationService: jest.fn().mockImplementation(() => ({
-    sendToUser: jest.fn(async () => {}),
+    sendToUser: mockSendToUser,
   })),
 }));
 
@@ -144,6 +145,16 @@ describe('SubscriptionService — renewing at the end of the last period', () =>
       startDate,
     });
 
+  /** Lo mismo, con el **Trim** confirmado por el administrador. */
+  const assignTrimming = async (startDate?: Date | string): Promise<any> =>
+    service.createSubscription({
+      userId: 'user-1',
+      planId: plan.id,
+      companyId: 'comp-1',
+      startDate,
+      confirmTrim: true,
+    });
+
   const periodsOf = (subscription: any) =>
     collectionOf(subscription)
       .getItems()
@@ -156,6 +167,7 @@ describe('SubscriptionService — renewing at the end of the last period', () =>
       .length > 0;
 
   beforeEach(() => {
+    mockSendToUser.mockReset().mockResolvedValue(undefined);
     jest.useFakeTimers().setSystemTime(NOW.getTime());
     jest.spyOn(console, 'log').mockImplementation(() => {});
 
@@ -1083,6 +1095,528 @@ describe('SubscriptionService — renewing at the end of the last period', () =>
       });
 
       expect(periodsOf(held)).toHaveLength(1);
+    });
+  });
+
+  describe('Trim: a confirmed start before X', () => {
+    const TODAY = new Date(2026, 2, 10);
+    const TODAY_PLUS_MONTH = new Date(2026, 3, 10);
+    const D = new Date(2026, 2, 15);
+    const D_PLUS_MONTH = new Date(2026, 3, 15);
+
+    it('ends the current period there and schedules the next one', async () => {
+      const held = hold();
+
+      const response = await assignTrimming('2026-03-15');
+
+      expect(response).toMatchObject({ code: 200, subscription: held });
+      expect(subscriptions).toEqual([held]);
+      expect(periodsOf(held)).toEqual([
+        [START, D],
+        [D, D_PLUS_MONTH],
+      ]);
+      expect(stored[0].originalEnd).toEqual(X);
+      expect(held).toMatchObject({
+        status: SubscriptionStatus.ACTIVE,
+        currentPeriodEnd: D,
+        nextBillingDate: D,
+      });
+    });
+
+    it('keeps access before, at and after the trim date', async () => {
+      const held = hold();
+      await assignTrimming(D);
+
+      for (const instant of [
+        NOW,
+        new Date(D.getTime() - 1),
+        D,
+        new Date(2026, 2, 15, 1, 59),
+      ]) {
+        at(instant);
+        expect(await hasAccess()).toBe(true);
+      }
+
+      at(new Date(2026, 2, 15, 2));
+      await service.processBillingCycle();
+      expect(await hasAccess()).toBe(true);
+      expect(held.currentPeriodEnd).toEqual(D_PLUS_MONTH);
+    });
+
+    it('today starts the next period at once', async () => {
+      const held = hold({ status: SubscriptionStatus.TRIALING });
+
+      await assignTrimming();
+
+      expect(periodsOf(held)).toEqual([
+        [START, TODAY],
+        [TODAY, TODAY_PLUS_MONTH],
+      ]);
+      expect(held).toMatchObject({
+        status: SubscriptionStatus.ACTIVE,
+        currentPeriodStart: TODAY,
+        currentPeriodEnd: TODAY_PLUS_MONTH,
+      });
+      expect(await hasAccess()).toBe(true);
+      expect(
+        await (subscriptionResolvers as any).Subscription.periodCount(
+          held,
+          {},
+          { em }
+        )
+      ).toBe(2);
+    });
+
+    it.each([
+      ['a time plan', undefined],
+      ['a Session Pack', 10],
+    ])(
+      'that leaves the current period without days is refused: %s',
+      async (_name, sessionCount) => {
+        plan.sessionCount = sessionCount;
+        const held = hold({
+          currentPeriodStart: new Date(2026, 2, 10, 9),
+          currentPeriodEnd: new Date(2026, 3, 10, 9),
+        });
+
+        await expect(assignTrimming()).rejects.toThrow(
+          BAD_REQUEST_ERRORS.TRIM_LEAVES_NO_PERIOD
+        );
+        expect(periodsOf(held)).toHaveLength(1);
+        expect(subscriptions).toHaveLength(1);
+      }
+    );
+
+    it('repeating the one of today does not grant another period', async () => {
+      const held = hold();
+      await assignTrimming();
+
+      await expect(assignTrimming()).rejects.toThrow(
+        BAD_REQUEST_ERRORS.TRIM_LEAVES_NO_PERIOD
+      );
+      expect(periodsOf(held)).toHaveLength(2);
+    });
+
+    it('before today is the same conflict as without confirming', async () => {
+      const held = hold();
+
+      await expect(assignTrimming(new Date(2026, 2, 9))).rejects.toThrow(
+        CONFLICT_ERRORS.BACKDATED_OVERLAPS_EXISTING_ENTITLEMENT
+      );
+      expect(periodsOf(held)).toEqual([[START, X]]);
+    });
+
+    it('without confirming, a trim already scheduled stays as it was', async () => {
+      const held = hold();
+      await assignTrimming(D);
+
+      await expect(assign(new Date(2026, 2, 17))).rejects.toThrow(
+        CONFLICT_ERRORS.USER_ALREADY_ACTIVE_IN_PLAN
+      );
+      expect(periodsOf(held)).toEqual([
+        [START, D],
+        [D, D_PLUS_MONTH],
+      ]);
+    });
+
+    it('never trims a plan the platform charges', async () => {
+      plan.amount = 5000;
+      const held = hold();
+
+      await expect(assignTrimming()).rejects.toThrow(
+        CONFLICT_ERRORS.USER_ALREADY_ACTIVE_IN_PLAN
+      );
+      expect(periodsOf(held)).toEqual([[START, X]]);
+    });
+
+    it('the confirmation changes nothing when there is no overlap', async () => {
+      const held = hold();
+
+      await assignTrimming(X);
+
+      expect(periodsOf(held)[0]).toEqual([START, X]);
+      expect(stored[0].originalEnd).toBeUndefined();
+    });
+
+    it('another trim is measured from the original end', async () => {
+      const later = new Date(2026, 2, 17);
+      const held = hold();
+      await assignTrimming(D);
+
+      await assignTrimming(later);
+
+      expect(periodsOf(held)).toEqual([
+        [START, later],
+        [later, new Date(2026, 3, 17)],
+      ]);
+      expect(stored[0].originalEnd).toEqual(X);
+    });
+
+    it('replaces a Future Subscription to the plan', async () => {
+      const held = hold();
+      const { subscription: future } = await assign(new Date(2026, 2, 28));
+
+      await assignTrimming(D);
+
+      expect(future.closingReason).toBe(SubscriptionClosingReason.ANNULLED);
+      expect(periodsOf(held)).toHaveLength(2);
+    });
+
+    it('takes the permission of the Radical Cancellation', async () => {
+      const held = hold();
+      const assignAs = (permissionNames: string[], confirmTrim?: boolean) =>
+        (subscriptionResolvers.Mutation as any).createSubscription(
+          {},
+          {
+            subscription: {
+              userId: 'user-1',
+              planId: plan.id,
+              startDate: '2026-03-15',
+              confirmTrim,
+            },
+          },
+          {
+            em,
+            paymentProcessor: {},
+            currentUser: {
+              id: 'admin-1',
+              activeCompanyId: 'comp-1',
+              permissionNames,
+            },
+          }
+        );
+
+      await expect(assignAs([], true)).rejects.toBeInstanceOf(ForbiddenError);
+      await expect(assignAs([])).rejects.toThrow(
+        CONFLICT_ERRORS.USER_ALREADY_ACTIVE_IN_PLAN
+      );
+      expect(periodsOf(held)).toHaveLength(1);
+
+      await assignAs(['plans:manage'], true);
+      expect(periodsOf(held)).toHaveLength(2);
+    });
+
+    describe('of a Session Pack', () => {
+      const live = () =>
+        new EntitlementService(em).findLiveSubscriptions('user-1', 'comp-1');
+
+      beforeEach(() => {
+        plan.sessionCount = 10;
+      });
+
+      it('closes it at the new date and the next is another subscription', async () => {
+        const pack = hold({ creditsUsed: 3 });
+
+        const { code, subscription: next } = await assignTrimming(D);
+
+        expect(code).toBe(201);
+        expect(next).not.toBe(pack);
+        expect(next).toMatchObject({ creditsTotal: 10, creditsUsed: 0 });
+        expect(periodsOf(pack)).toEqual([[START, D]]);
+        expect(periodsOf(next)).toEqual([[D, D_PLUS_MONTH]]);
+
+        for (const [instant, expected] of [
+          [new Date(D.getTime() - 1), pack],
+          [D, next],
+        ] as const) {
+          at(instant);
+          expect(await live()).toEqual([expected]);
+        }
+
+        at(new Date(2026, 2, 15, 2));
+        await service.processBillingCycle();
+        expect(pack).toMatchObject({
+          status: SubscriptionStatus.CANCELED,
+          closingReason: SubscriptionClosingReason.EXPIRED,
+          currentPeriodEnd: D,
+        });
+        expect(await live()).toEqual([next]);
+      });
+
+      it('today closes it right away', async () => {
+        const pack = hold();
+
+        const { subscription: next } = await assignTrimming();
+
+        expect(pack).toMatchObject({
+          status: SubscriptionStatus.CANCELED,
+          closingReason: SubscriptionClosingReason.EXPIRED,
+          currentPeriodEnd: TODAY,
+        });
+        expect(pack.nextBillingDate).toBeUndefined();
+        expect(periodsOf(next)).toEqual([[TODAY, TODAY_PLUS_MONTH]]);
+        expect(await live()).toEqual([next]);
+      });
+
+      it('moves the one that was already going to follow it', async () => {
+        const pack = hold();
+        const { subscription: next } = await assign(X);
+
+        for (const [date, end] of [
+          [D, D_PLUS_MONTH],
+          [TODAY, TODAY_PLUS_MONTH],
+        ]) {
+          const response = await assignTrimming(date);
+          expect(response).toMatchObject({ code: 200, subscription: next });
+          expect(periodsOf(pack)).toEqual([[START, date]]);
+          expect(periodsOf(next)).toEqual([[date, end]]);
+          expect(stored[0].originalEnd).toEqual(X);
+        }
+        expect(subscriptions).toHaveLength(2);
+        expect(await live()).toEqual([next]);
+      });
+
+      it('recovers its end when the next one is annulled or moved to X', async () => {
+        const pack = hold();
+        const { subscription: next } = await assignTrimming(D);
+
+        await assign(X);
+        expect(periodsOf(pack)).toEqual([[START, X]]);
+
+        await assignTrimming(D);
+        await service.radicalCancelSubscription(
+          { subscriptionId: next.id, reason: 'mistake' },
+          'admin-1'
+        );
+        expect(periodsOf(pack)).toEqual([[START, X]]);
+        expect(pack.currentPeriodEnd).toEqual(X);
+      });
+    });
+
+    describe('tells the member', () => {
+      const messages = () => mockSendToUser.mock.calls.map(call => call[2]);
+      const annul = (subscription: any) =>
+        service.annulScheduledPeriod(subscription.id, 'admin-1');
+      const TRIMMED_TO_15 =
+        'Tu periodo actual de "Cash membership" acaba el 15/03/2026 y el siguiente va del 15/03/2026 al 15/04/2026.';
+
+      it.each([
+        ['a time plan', undefined],
+        ['a Session Pack', 10],
+      ])('the new dates: %s', async (_name, sessionCount) => {
+        plan.sessionCount = sessionCount;
+        hold();
+
+        const { subscription } = await assignTrimming(D);
+
+        expect(mockSendToUser).toHaveBeenCalledWith(
+          'user-1',
+          expect.any(String),
+          TRIMMED_TO_15,
+          { type: 'info', subscriptionId: subscription.id },
+          'comp-1'
+        );
+        expect(messages()).toHaveLength(1);
+      });
+
+      it('once the transaction is over, and a failed push undoes nothing', async () => {
+        const held = hold();
+        let committed = false;
+        em.transactional.mockImplementation(async (work: any) => {
+          const result = await work(em);
+          committed = true;
+          return result;
+        });
+        mockSendToUser.mockImplementation(async () => {
+          expect(committed).toBe(true);
+          throw new Error('push down');
+        });
+        jest.spyOn(console, 'error').mockImplementation(() => {});
+
+        const response = await assignTrimming(D);
+
+        expect(mockSendToUser).toHaveBeenCalledTimes(1);
+        expect(response.success).toBe(true);
+        expect(held.currentPeriodEnd).toEqual(D);
+      });
+
+      it('nothing when no day is lost', async () => {
+        const held = hold();
+        await assign(X);
+        await assign(new Date(2026, 2, 28));
+        await assign(X);
+        await annul(held);
+
+        expect(messages()).toEqual([]);
+      });
+
+      it('nothing new when the same trim is asked for again', async () => {
+        hold();
+        await assignTrimming(D);
+        await assignTrimming(D);
+
+        expect(messages()).toEqual([TRIMMED_TO_15]);
+      });
+
+      it.each([
+        [
+          'renewing at X',
+          X,
+          'acaba el 20/03/2026 y el siguiente va del 20/03/2026 al 20/04/2026.',
+        ],
+        [
+          'leaving a gap',
+          new Date(2026, 2, 28),
+          'acaba el 20/03/2026 y el siguiente va del 28/03/2026 al 28/04/2026.',
+        ],
+      ])('again when it is replaced by %s', async (_name, date, text) => {
+        hold();
+        await assignTrimming(D);
+
+        await assign(date);
+
+        expect(messages()).toHaveLength(2);
+        expect(messages()[1]).toContain(text);
+      });
+
+      it('again when it is annulled', async () => {
+        const held = hold();
+        await assignTrimming(D);
+
+        await annul(held);
+
+        expect(messages()[1]).toBe(
+          'Tu periodo actual de "Cash membership" acaba el 20/03/2026. El siguiente periodo que tenías programado se ha anulado.'
+        );
+      });
+
+      it('when the pack that was to follow is annulled, in one message', async () => {
+        plan.sessionCount = 10;
+        hold();
+        const { subscription: next } = await assignTrimming(D);
+
+        await service.radicalCancelSubscription(
+          { subscriptionId: next.id, reason: 'mistake' },
+          'admin-1'
+        );
+
+        expect(messages()).toHaveLength(2);
+        expect(messages()[1]).toContain('se ha anulado');
+        expect(messages()[1]).toContain(
+          'Tu periodo actual vuelve a acabar el 20/03/2026.'
+        );
+      });
+    });
+
+    describe('changing a trimmed period', () => {
+      const annul = (subscription: any) =>
+        service.annulScheduledPeriod(subscription.id, 'admin-1');
+      const extend = (subscription: any) =>
+        service.extendPeriod(subscription.id, 5, 'admin-1', 'gym closed');
+      const day = (n: number, month = 2) => new Date(2026, month, n);
+
+      it('extending it keeps the trim: the days are also added to the original end', async () => {
+        const held = hold();
+        await assignTrimming(D);
+
+        await extend(held);
+        expect(periodsOf(held)).toEqual([
+          [START, day(20)],
+          [day(20), day(20, 3)],
+        ]);
+
+        await annul(held);
+        expect(periodsOf(held)).toEqual([[START, day(25)]]);
+        expect(held.currentPeriodEnd).toEqual(day(25));
+      });
+
+      it('an end set by an administrator is the one kept', async () => {
+        const held = hold();
+        await assignTrimming(D);
+
+        await service.adminOverride({
+          subscriptionId: held.id,
+          currentPeriodEnd: day(12),
+          reason: 'agreed',
+          adminId: 'admin-1',
+        });
+        await annul(held);
+
+        expect(periodsOf(held)).toEqual([[START, day(12)]]);
+        // Conocía el periodo que se ha anulado.
+        expect(mockSendToUser).toHaveBeenCalledTimes(2);
+      });
+
+      it('changing plan recalculates it whole, and that end is the one kept', async () => {
+        const held = hold();
+        await assignTrimming(D);
+        plan = {
+          ...plan,
+          id: 'plan-yearly',
+          interval: PlanInterval.YEAR,
+        };
+
+        await service.changePlan({
+          subscriptionId: held.id,
+          newPlanId: 'plan-yearly',
+        });
+        await annul(held);
+
+        expect(periodsOf(held)).toEqual([[START, new Date(2027, 1, 20)]]);
+      });
+
+      it('a Radical Cancellation is never undone by a later annulment', async () => {
+        plan.sessionCount = 10;
+        const pack = hold();
+        const { subscription: next } = await assignTrimming(D);
+        const cancel = (subscription: any) =>
+          service.radicalCancelSubscription(
+            { subscriptionId: subscription.id, reason: 'fraud' },
+            'admin-1'
+          );
+        await cancel(pack);
+        await service.adminOverride({
+          subscriptionId: pack.id,
+          status: SubscriptionStatus.ACTIVE,
+          currentPeriodEnd: day(13),
+          reason: 'mistake',
+          adminId: 'admin-1',
+        });
+
+        await cancel(next);
+
+        expect(periodsOf(pack)).toEqual([[START, day(13)]]);
+      });
+
+      it('extending a pack pushes back the one that follows', async () => {
+        plan.sessionCount = 10;
+        const pack = hold();
+        const { subscription: next } = await assignTrimming(D);
+
+        await extend(pack);
+
+        expect(periodsOf(pack)).toEqual([[START, day(20)]]);
+        expect(periodsOf(next)).toEqual([[day(20), day(20, 3)]]);
+      });
+
+      it('resuming a paused pack pushes back the one that follows', async () => {
+        plan.sessionCount = 10;
+        const pack = hold();
+        const { subscription: next } = await assignTrimming(D);
+        await service.pauseSubscription(pack.id);
+
+        await service.resumeSubscription(pack.id);
+
+        expect(next.currentPeriodStart).toEqual(pack.currentPeriodEnd);
+      });
+
+      it.each(['extend', 'resume'])(
+        'a pack already relieved cannot come back: %s',
+        async action => {
+          plan.sessionCount = 10;
+          const pack = hold();
+          await assignTrimming(D);
+          if (action === 'resume') await service.pauseSubscription(pack.id);
+          at(new Date(2026, 2, 15, 1));
+
+          await expect(
+            action === 'resume'
+              ? service.resumeSubscription(pack.id)
+              : extend(pack)
+          ).rejects.toThrow(CONFLICT_ERRORS.USER_ALREADY_ACTIVE_IN_PLAN);
+          expect(periodsOf(pack)).toEqual([[START, D]]);
+        }
+      );
     });
   });
 });

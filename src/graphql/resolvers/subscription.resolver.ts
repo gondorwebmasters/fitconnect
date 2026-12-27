@@ -3,7 +3,11 @@ import { SubscriptionPeriod } from '../../entities/SubscriptionPeriod';
 import { SubscriptionPeriodService } from '../../services/subscription-period.service';
 import { SubscriptionService } from '../../services/subscription.service';
 import { ContextProps } from '../../types/resolvers';
-import { handleError, UnauthorizedError } from '../../utils/errors.util';
+import {
+  ForbiddenError,
+  handleError,
+  UnauthorizedError,
+} from '../../utils/errors.util';
 import {
   plansPermissions,
   subcriptionsPermissions,
@@ -132,6 +136,16 @@ export const createSubscription = async (
   context: ContextProps
 ) => {
   try {
+    // Un Trim quita días a un miembro: mismo permiso que cortarle el acceso.
+    if (
+      args.subscription.confirmTrim &&
+      !hasPermissions(
+        context.currentUser,
+        plansPermissions.CREATE_UPDATE_DELETE
+      )
+    ) {
+      throw new ForbiddenError();
+    }
     const service = new SubscriptionService(
       context.em,
       context.paymentProcessor

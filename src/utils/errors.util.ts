@@ -80,6 +80,8 @@ export const BAD_REQUEST_ERRORS = {
     'A closed subscription to an external plan cannot be reactivated. An administrator must assign the plan again.',
   EXTERNAL_PLAN_CANNOT_FORCE_RENEWAL:
     'A subscription to an external plan cannot be force-renewed: the platform does not charge for it',
+  TRIM_LEAVES_NO_PERIOD:
+    'Cannot start the next period that early: it would leave the current one without a single day',
   NO_SCHEDULED_PERIOD:
     'There is no scheduled period to annul: it has already started, or none was scheduled',
   CANNOT_CHANGE_PLAN_WITH_SESSION_PACK:

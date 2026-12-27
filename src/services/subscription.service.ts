@@ -33,7 +33,10 @@ import {
   classifyStart,
   hasNotStarted,
   isOpen,
+  isRenewable,
   isStillLive,
+  leavesCurrentPeriod,
+  mayTrimAt,
   selectLastSubscription,
 } from '../utils/subscription-start.util';
 import { sendSubscriptionExpiryWarning } from '../utils/templates.util';
@@ -49,7 +52,10 @@ import {
 import { InvoiceService } from './invoice.service';
 import { NotificationService } from './notification.service';
 import { PaymentProcessor } from './payment-processor.interface';
-import { SubscriptionPeriodService } from './subscription-period.service';
+import {
+  PeriodDates,
+  SubscriptionPeriodService,
+} from './subscription-period.service';
 import { TransactionService } from './transaction.service';
 
 // ─────────────────────────────────────────────
@@ -65,6 +71,22 @@ interface CreateSubscriptionInput {
   metadata?: Record<string, any>;
   companyId: string;
   startDate?: string | Date;
+  /** El administrador acepta el **Trim** que supone empezar antes de X. */
+  confirmTrim?: boolean;
+}
+
+/** Las fechas del miembro en un plan: hasta cuándo dura lo suyo y qué le sigue. */
+interface MemberDates {
+  subscription: Subscription;
+  end: Date;
+  next?: PeriodDates;
+}
+
+/** Resultado de asignar un plan. */
+interface Assignment {
+  response: ServiceResponse;
+  /** Fechas que hay que contar al miembro: las cambia o las deshace un Trim. */
+  redated?: MemberDates;
 }
 
 interface UpdateSubscriptionInput {
@@ -196,7 +218,10 @@ export class SubscriptionService extends BaseService {
    *    **Session Pack** no se renueva: es otra suscripción, que empieza en X.
    *  - Después de X → otra suscripción, con hueco (**Suscripción Futura** si aún
    *    no ha llegado).
-   *  - Antes de X → se rechaza.
+   *  - Antes de X, con la suscripción vigente → **Trim**, solo si se confirma
+   *    con `confirmTrim` y desde hoy: el periodo en curso acaba en esa fecha y
+   *    ahí empieza el siguiente. Se avisa al miembro.
+   *  - Antes de X en cualquier otro caso → se rechaza.
    *
    * Lo que ya hubiera programado a ese plan, periodo o Suscripción Futura, se
    * sustituye: la fecha se juzga como si no existiera, y solo si es válida deja
@@ -210,7 +235,8 @@ export class SubscriptionService extends BaseService {
    *   de fecha (200).
    * @throws ConflictError si la fecha pisa el último periodo de ese plan.
    * @throws BadRequestError si la fecha de inicio no le corresponde al plan
-   *   (ver `validateStartDateForPlan`).
+   *   (ver `validateStartDateForPlan`) o si un Trim dejaría sin días el periodo
+   *   en curso.
    */
   public async createSubscription(
     input: CreateSubscriptionInput
@@ -223,9 +249,11 @@ export class SubscriptionService extends BaseService {
 
     // Un alta con cobro no puede ir en una transacción: un rollback no
     // devolvería el dinero.
-    if (!this.isExternalPlan(plan)) return this.assignPlan(user, plan, input);
+    if (!this.isExternalPlan(plan)) {
+      return (await this.assignPlan(user, plan, input)).response;
+    }
 
-    return this.inTransaction(async service => {
+    const { response, redated } = await this.inTransaction(async service => {
       await service.lockSubscriptionsToPlan(
         user,
         plan,
@@ -233,6 +261,10 @@ export class SubscriptionService extends BaseService {
       );
       return service.assignPlan(user, plan, input);
     });
+
+    // Con la transacción ya confirmada: un fallo del aviso no deshace nada.
+    if (redated) await this.notifyMemberDates(redated);
+    return response;
   }
 
   /** `createSubscription`, ya validada y con las filas del plan bloqueadas. */
@@ -240,7 +272,7 @@ export class SubscriptionService extends BaseService {
     user: User,
     plan: Plan,
     input: CreateSubscriptionInput
-  ): Promise<ServiceResponse> {
+  ): Promise<Assignment> {
     const now = new Date();
     const requested = moment(input.startDate ?? now)
       .startOf('day')
@@ -257,8 +289,12 @@ export class SubscriptionService extends BaseService {
       now,
       last && (await this.periods.getUntrimmedEnd(last, now))
     );
+    const trims =
+      outcome.kind === 'overlap' &&
+      !!input.confirmTrim &&
+      mayTrimAt(requested, outcome.subscription, now);
 
-    if (outcome.kind === 'overlap') {
+    if (outcome.kind === 'overlap' && !trims) {
       throw new ConflictError(
         this.isBackdated(requested)
           ? CONFLICT_ERRORS.BACKDATED_OVERLAPS_EXISTING_ENTITLEMENT
@@ -268,13 +304,26 @@ export class SubscriptionService extends BaseService {
     if (outcome.kind === 'rewrites') {
       throw new ConflictError(CONFLICT_ERRORS.START_BEFORE_LAST_PERIOD_END);
     }
-    if (outcome.kind === 'renewal') {
-      return this.renewSubscription(outcome.subscription, future, input, now);
+    if (trims && !leavesCurrentPeriod(requested, outcome.subscription)) {
+      throw new BadRequestError(BAD_REQUEST_ERRORS.TRIM_LEAVES_NO_PERIOD);
+    }
+    const trimEnd = trims ? requested : undefined;
+    if (
+      outcome.kind === 'renewal' ||
+      (outcome.kind === 'overlap' && isRenewable(outcome.subscription))
+    ) {
+      return this.renewSubscription(
+        outcome.subscription,
+        future,
+        input,
+        now,
+        trimEnd
+      );
     }
 
     // Primero se crea y luego se retira lo sustituido: si crear falla, lo
     // programado sigue como estaba.
-    const { start } = outcome;
+    const start = outcome.kind === 'new' ? outcome.start : requested;
     if (this.isBackdated(start)) {
       this.assertNoOverlap(
         all.filter(s => s !== future),
@@ -288,7 +337,7 @@ export class SubscriptionService extends BaseService {
         start
       );
       if (future) await this.annulReplacedSubscription(future, now);
-      return response;
+      return { response };
     }
 
     // Como máximo una Suscripción Futura **por plan** (ADR 0006, decisión 8):
@@ -297,7 +346,23 @@ export class SubscriptionService extends BaseService {
       ? await this.moveFutureSubscriptionStart(future, plan, start)
       : await this.createSubscriptionFromScratch(user, plan, input, start);
 
-    if (last) await this.discardReplacedPeriod(last, now);
+    const redates = last && (await this.redatePeriod(last, now, trimEnd));
+
+    // Recortado hoy, su periodo ya ha acabado: no espera al cron, que la nueva
+    // ya está vigente.
+    if (trimEnd && last && this.isClosed(last, now)) {
+      this.applyCanceledTransition(
+        last,
+        now,
+        SubscriptionClosingReason.EXPIRED
+      );
+      this.appendHistory(
+        last,
+        'canceled',
+        'system',
+        'Closed at its trimmed end: another subscription took over'
+      );
+    }
 
     // La nueva releva a la vigente **del mismo plan**, que deja de renovar para
     // no solaparse con ella. Ninguna otra del Entitlement se toca.
@@ -311,7 +376,23 @@ export class SubscriptionService extends BaseService {
       );
     }
     await this.em.flush();
-    return response;
+
+    if (!redates) return { response };
+
+    const { subscription } = response as unknown as {
+      subscription: Subscription;
+    };
+    return {
+      response,
+      redated: {
+        subscription,
+        end: last.currentPeriodEnd!,
+        next: {
+          start: subscription.currentPeriodStart,
+          end: subscription.currentPeriodEnd,
+        },
+      },
+    };
   }
 
   /**
@@ -321,15 +402,17 @@ export class SubscriptionService extends BaseService {
    *
    * @param subscription - La última suscripción al plan, vigente o **Lapsed**.
    * @param future - La Suscripción Futura a ese plan, si la hay: se anula.
+   * @param trimEnd - Con un **Trim**, dónde acaba antes el periodo en curso.
    */
   private async renewSubscription(
     subscription: Subscription,
     future: Subscription | undefined,
     input: CreateSubscriptionInput,
-    now: Date
-  ): Promise<ServiceResponse> {
+    now: Date,
+    trimEnd?: Date
+  ): Promise<Assignment> {
     if (future) await this.annulReplacedSubscription(future, now);
-    await this.discardReplacedPeriod(subscription, now);
+    const redates = await this.redatePeriod(subscription, now, trimEnd);
 
     if (subscription.currentPeriodEnd! <= now) this.reopen(subscription);
     const { periodStart, periodEnd } = this.periods.renew(subscription, now);
@@ -347,32 +430,73 @@ export class SubscriptionService extends BaseService {
     );
     await this.em.flush();
 
-    return createServiceResponse(
-      200,
-      'Subscription renewed successfully',
-      true,
-      { subscription }
-    );
+    return {
+      response: createServiceResponse(
+        200,
+        'Subscription renewed successfully',
+        true,
+        { subscription }
+      ),
+      redated: redates
+        ? {
+            subscription,
+            end: periodStart,
+            next: { start: periodStart, end: periodEnd },
+          }
+        : undefined,
+    };
   }
 
-  /** Retira el periodo programado de una suscripción porque otro lo sustituye. */
+  /**
+   * Prepara la suscripción para lo que se acaba de pedir: retira lo que tenía
+   * programado, con su **Trim**, y si hay uno nuevo lo aplica.
+   *
+   * @returns Si cambian fechas que el miembro conoce por un aviso de Trim, o que
+   *   debe conocer. Repetir el mismo recorte no cambia ninguna.
+   */
+  private async redatePeriod(
+    subscription: Subscription,
+    now: Date,
+    trimEnd?: Date
+  ): Promise<boolean> {
+    const previousEnd = subscription.currentPeriodEnd;
+    const wasTrimmed = await this.discardReplacedPeriod(subscription, now);
+    if (!trimEnd) return wasTrimmed;
+
+    const originalEnd = subscription.currentPeriodEnd!;
+    await this.periods.trimPeriod(subscription, trimEnd);
+    this.appendHistory(
+      subscription,
+      'trimmed',
+      'system',
+      `The current period ends on ${trimEnd.toISOString()} instead of ${originalEnd.toISOString()}`
+    );
+    return !wasTrimmed || previousEnd?.getTime() !== trimEnd.getTime();
+  }
+
+  /**
+   * Retira el periodo programado de una suscripción porque otro lo sustituye.
+   *
+   * @returns Si estaba recortada.
+   */
   private async discardReplacedPeriod(
     subscription: Subscription,
     now: Date
-  ): Promise<void> {
+  ): Promise<boolean> {
     const discarded = await this.periods.discardScheduledPeriod(
       subscription,
       now
     );
-    await this.periods.restoreOriginalEnd(subscription, now);
-    if (!discarded) return;
-
-    this.appendHistory(
-      subscription,
-      'scheduled_period_annulled',
-      'system',
-      'The scheduled period was replaced by another start date'
-    );
+    const wasTrimmed = await this.periods.restoreOriginalEnd(subscription, now);
+    if (discarded) {
+      this.appendHistory(
+        subscription,
+        'scheduled_period_annulled',
+        'system',
+        'The scheduled period was replaced by another start date'
+      );
+    }
+    return wasTrimmed;
   }
 
   /** Anula una **Suscripción Futura** porque otra cosa la sustituye. */
@@ -504,6 +628,46 @@ export class SubscriptionService extends BaseService {
       ),
       future: all.find(s => hasNotStarted(s, now) && isOpen(s)),
     };
+  }
+
+  /**
+   * El periodo en curso de `subscription` va a acabar en `end`: la que espera
+   * para seguir al mismo plan —el siguiente **Session Pack**, o una Suscripción
+   * Futura— se retrasa hasta entonces, para no coincidir nunca las dos.
+   *
+   * @throws ConflictError si otra al mismo plan ya la ha relevado.
+   */
+  private async makeRoomUntil(
+    subscription: Subscription,
+    end: Date,
+    now: Date
+  ): Promise<void> {
+    if (end <= now) return;
+
+    const others = await this.em.find(
+      Subscription,
+      {
+        id: { $ne: subscription.id },
+        user: subscription.user,
+        plan: subscription.plan,
+        company: subscription.company ?? null,
+        status: {
+          $in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING],
+        },
+      },
+      { filters: false, populate: ['plan'] }
+    );
+    for (const other of others) {
+      await this.startScheduledPeriod(other, now);
+      if (!hasNotStarted(other, now) && isStillLive(other, now)) {
+        throw new ConflictError(CONFLICT_ERRORS.USER_ALREADY_ACTIVE_IN_PLAN);
+      }
+    }
+    for (const other of others) {
+      if (hasNotStarted(other, now) && other.currentPeriodStart! < end) {
+        await this.periods.movePeriod(other, other.plan, end);
+      }
+    }
   }
 
   /**
@@ -702,59 +866,69 @@ export class SubscriptionService extends BaseService {
     if (!subscription) throw new NotFoundError('Subscription');
     this.assertBelongsToCompany(subscription, requesterCompanyId);
 
-    const annulsFuture = await this.inTransaction(async service => {
-      const toSamePlan = await service.lockSubscriptionsToPlan(
-        subscription.user,
-        subscription.plan,
-        subscription.company
-      );
-      const now = new Date();
-      await service.startScheduledPeriod(subscription, now);
-      // Sobre una cerrada no se reescribe cuándo terminó.
-      if (service.isClosed(subscription, now)) {
-        throw new BadRequestError(
-          BAD_REQUEST_ERRORS.SUBSCRIPTION_ALREADY_CLOSED
+    const { isFuture: annulsFuture, restoredEnd } = await this.inTransaction(
+      async service => {
+        const toSamePlan = await service.lockSubscriptionsToPlan(
+          subscription.user,
+          subscription.plan,
+          subscription.company
         );
-      }
-      // Una futura que aún no ha empezado no se corta: se anula. Si recortó al
-      // Session Pack al que iba a relevar, este recupera sus días.
-      const isFuture = hasNotStarted(subscription, now);
-      await service.closeNow(
-        subscription,
-        now,
-        isFuture
-          ? SubscriptionClosingReason.ANNULLED
-          : SubscriptionClosingReason.RADICAL_CANCELLATION
-      );
-      if (isFuture) {
-        for (const other of toSamePlan) {
-          if (other !== subscription) {
-            await service.periods.restoreOriginalEnd(other, now);
+        const now = new Date();
+        await service.startScheduledPeriod(subscription, now);
+        // Sobre una cerrada no se reescribe cuándo terminó.
+        if (service.isClosed(subscription, now)) {
+          throw new BadRequestError(
+            BAD_REQUEST_ERRORS.SUBSCRIPTION_ALREADY_CLOSED
+          );
+        }
+        // Una futura que aún no ha empezado no se corta: se anula. Si recortó al
+        // Session Pack al que iba a relevar, este recupera sus días.
+        const isFuture = hasNotStarted(subscription, now);
+        await service.closeNow(
+          subscription,
+          now,
+          isFuture
+            ? SubscriptionClosingReason.ANNULLED
+            : SubscriptionClosingReason.RADICAL_CANCELLATION
+        );
+        let restoredEnd: Date | undefined;
+        if (isFuture) {
+          for (const other of toSamePlan) {
+            if (
+              other !== subscription &&
+              (await service.periods.restoreOriginalEnd(other, now))
+            ) {
+              restoredEnd = other.currentPeriodEnd;
+            }
           }
         }
+
+        service.appendHistory(
+          subscription,
+          'radical_canceled',
+          adminId,
+          `[ADMIN] Immediate (radical) cancellation. Reason: ${input.reason}`
+        );
+        subscription.metadata = {
+          ...subscription.metadata,
+          cancellation_reason: input.reason,
+        };
+
+        await service.em.flush();
+        return { isFuture, restoredEnd };
       }
-
-      service.appendHistory(
-        subscription,
-        'radical_canceled',
-        adminId,
-        `[ADMIN] Immediate (radical) cancellation. Reason: ${input.reason}`
-      );
-      subscription.metadata = {
-        ...subscription.metadata,
-        cancellation_reason: input.reason,
-      };
-
-      await service.em.flush();
-      return isFuture;
-    });
+    );
 
     await this.notifyMemberOfCancellationChange(
       subscription,
       adminId,
       annulsFuture ? 'Suscripción anulada' : 'Suscripción cancelada',
       annulsFuture
-        ? `Tu suscripción a "${subscription.plan.name}" que iba a empezar más adelante se ha anulado. Motivo: ${input.reason}`
+        ? `Tu suscripción a "${subscription.plan.name}" que iba a empezar más adelante se ha anulado. Motivo: ${input.reason}${
+            restoredEnd
+              ? `. Tu periodo actual vuelve a acabar el ${this.formatDay(restoredEnd)}.`
+              : ''
+          }`
         : `Tu suscripción a "${subscription.plan.name}" se ha cancelado con efecto inmediato. Motivo: ${input.reason}`
     );
 
@@ -793,7 +967,7 @@ export class SubscriptionService extends BaseService {
     if (!subscription) throw new NotFoundError('Subscription');
     this.assertBelongsToCompany(subscription, requesterCompanyId);
 
-    await this.inTransaction(async service => {
+    const wasTrimmed = await this.inTransaction(async service => {
       await service.lockSubscriptionsToPlan(
         subscription.user,
         subscription.plan,
@@ -803,7 +977,10 @@ export class SubscriptionService extends BaseService {
       if (!(await service.periods.discardScheduledPeriod(subscription, now))) {
         throw new BadRequestError(BAD_REQUEST_ERRORS.NO_SCHEDULED_PERIOD);
       }
-      await service.periods.restoreOriginalEnd(subscription, now);
+      const restored = await service.periods.restoreOriginalEnd(
+        subscription,
+        now
+      );
 
       service.appendHistory(
         subscription,
@@ -812,7 +989,16 @@ export class SubscriptionService extends BaseService {
         `[ADMIN] Scheduled period annulled. Access ends on ${subscription.currentPeriodEnd!.toISOString()}`
       );
       await service.em.flush();
+      return restored;
     });
+
+    // El miembro conocía las fechas del Trim; de una Renewal no se le avisó.
+    if (wasTrimmed) {
+      await this.notifyMemberDates({
+        subscription,
+        end: subscription.currentPeriodEnd!,
+      });
+    }
 
     return createServiceResponse(200, 'Scheduled period annulled', true, {
       subscription,
@@ -954,6 +1140,11 @@ export class SubscriptionService extends BaseService {
     const isFree = subscription.plan.amount === 0;
 
     await this.startScheduledPeriod(subscription, now);
+    await this.makeRoomUntil(
+      subscription,
+      this.periods.calculatePeriodEnd(now, subscription.plan),
+      now
+    );
     subscription.status = SubscriptionStatus.ACTIVE;
     await this.periods.startPeriod(subscription, now);
     subscription.failedPaymentAttempts = 0;
@@ -1178,7 +1369,14 @@ export class SubscriptionService extends BaseService {
     if (!subscription) throw new NotFoundError('Subscription');
     this.assertBelongsToCompany(subscription, requesterCompanyId);
 
-    await this.startScheduledPeriod(subscription);
+    const now = new Date();
+    await this.startScheduledPeriod(subscription, now);
+    if (
+      input.currentPeriodEnd !== undefined &&
+      isOpen({ status: input.status ?? subscription.status })
+    ) {
+      await this.makeRoomUntil(subscription, input.currentPeriodEnd, now);
+    }
     const changes: string[] = [];
 
     if (input.status !== undefined && input.status !== subscription.status) {
@@ -1207,7 +1405,11 @@ export class SubscriptionService extends BaseService {
 
     if (input.currentPeriodEnd !== undefined) {
       const old = subscription.currentPeriodEnd?.toISOString() ?? 'none';
-      await this.periods.changePeriodEnd(subscription, input.currentPeriodEnd);
+      await this.periods.changePeriodEnd(
+        subscription,
+        input.currentPeriodEnd,
+        now
+      );
       changes.push(
         `currentPeriodEnd: ${old} → ${input.currentPeriodEnd.toISOString()}`
       );
@@ -1339,11 +1541,14 @@ export class SubscriptionService extends BaseService {
     if (!subscription) throw new NotFoundError('Subscription');
     this.assertBelongsToCompany(subscription, requesterCompanyId);
 
-    await this.startScheduledPeriod(subscription);
-    const oldEnd = subscription.currentPeriodEnd ?? new Date();
-    const newEnd = this.addDays(oldEnd, days);
+    const now = new Date();
+    await this.startScheduledPeriod(subscription, now);
+    const newEnd = this.addDays(subscription.currentPeriodEnd ?? now, days);
+    if (isOpen(subscription)) {
+      await this.makeRoomUntil(subscription, newEnd, now);
+    }
 
-    await this.periods.changePeriodEnd(subscription, newEnd);
+    await this.periods.extendPeriod(subscription, days, now);
     subscription.nextBillingDate = newEnd;
 
     this.appendHistory(
@@ -2856,6 +3061,36 @@ export class SubscriptionService extends BaseService {
         error
       );
     }
+  }
+
+  /**
+   * Cuenta al miembro sus nuevas fechas en un plan tras un **Trim**, o tras
+   * deshacerlo. Secundaria: un fallo de la notificación no deshace la operación.
+   */
+  private async notifyMemberDates({
+    subscription,
+    end,
+    next,
+  }: MemberDates): Promise<void> {
+    const current = `Tu periodo actual de "${subscription.plan.name}" acaba el ${this.formatDay(end)}`;
+    try {
+      await this.notificationService.sendToUser(
+        subscription.user.id,
+        'Nuevas fechas de tu suscripción',
+        next
+          ? `${current} y el siguiente va del ${this.formatDay(next.start!)} al ${this.formatDay(next.end!)}.`
+          : `${current}. El siguiente periodo que tenías programado se ha anulado.`,
+        { type: 'info', subscriptionId: subscription.id },
+        this.extractCompanyId(subscription.company)
+      );
+    } catch (error) {
+      console.error('Error sending subscription dates notification:', error);
+    }
+  }
+
+  /** Un día para mostrarlo, en la zona horaria de los gimnasios. */
+  private formatDay(date: Date): string {
+    return moment(date).format('DD/MM/YYYY');
   }
 
   private async notifyPaymentFailed(subscription: Subscription): Promise<void> {

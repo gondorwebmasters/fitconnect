@@ -352,6 +352,12 @@ type SubscriptionPeriod {
     id: ID!
     periodStart: DateTime!
     periodEnd: DateTime!
+    """
+    Fin que recupera si se anula o sustituye lo programado tras un Trim. En el
+    periodo en curso es la X contra la que se juzga otra fecha. null si no se ha
+    recortado.
+    """
+    originalEnd: DateTime
     origin: SubscriptionPeriodOrigin!
     """Reference Price en céntimos al concederlo. Solo en External Plans; es orientativo, no dinero cobrado."""
     referencePrice: Float

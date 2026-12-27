@@ -35,6 +35,9 @@ suscripción aunque haya días sin acceso antes de la siguiente.
 3. **Recorte.** La suscripción sigue activa hasta la nueva fecha, donde acaba el
    periodo actual y empieza el siguiente. Se avisa al administrador de los días
    que se pierden y se notifica al miembro.
+   El fin original se conserva mientras se pueda anular lo que sigue: extender
+   suma los días también a él, y fijar otro fin (ajuste de administrador, cambio
+   de plan) lo sustituye.
 4. **Los Session Packs no se renuevan.** Otro bono del mismo plan es otra
    suscripción; si recorta al vigente, este se cierra en esa fecha y el aviso
    incluye los créditos que se pierden.

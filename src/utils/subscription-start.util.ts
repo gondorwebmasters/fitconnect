@@ -12,7 +12,7 @@ import {
  *
  * - `renewal`:  empieza en X ⇒ **Renewal** de esa misma suscripción.
  * - `new`:      otra suscripción, que empieza en `start`.
- * - `overlap`:  antes de X con la suscripción vigente.
+ * - `overlap`:  antes de X con la suscripción vigente: un **Trim**, si se confirma.
  * - `rewrites`: antes de X con la suscripción **Lapsed**: días ya disfrutados.
  */
 export type StartOutcome =
@@ -22,7 +22,7 @@ export type StartOutcome =
   | { kind: 'rewrites'; subscription: Subscription };
 
 /** ¿Da acceso, o lo dará al empezar? Solo mira el estado. */
-export function isOpen(subscription: Subscription): boolean {
+export function isOpen(subscription: Pick<Subscription, 'status'>): boolean {
   return (
     subscription.status === SubscriptionStatus.ACTIVE ||
     subscription.status === SubscriptionStatus.TRIALING
@@ -50,7 +50,7 @@ export function hasNotStarted(subscription: Subscription, now: Date): boolean {
 }
 
 /** ¿Es una suscripción a un plan que se puede renovar? Nunca un **Session Pack**. */
-function isRenewable(subscription: Subscription): boolean {
+export function isRenewable(subscription: Subscription): boolean {
   const { creditsTotal, plan } = subscription;
   return (creditsTotal ?? plan.sessionCount ?? null) === null;
 }
@@ -84,6 +84,27 @@ export function selectLastSubscription(
   const latestFirst = [...started].sort((a, b) => endOf(b) - endOf(a));
 
   return latestFirst.find(s => isStillLive(s, now)) ?? latestFirst[0];
+}
+
+/**
+ * ¿Puede un **Trim** empezar el siguiente periodo ese día? Los días ya
+ * disfrutados no se reescriben, y nunca se recorta un plan que la plataforma
+ * cobra.
+ */
+export function mayTrimAt(
+  requested: Date,
+  current: Subscription,
+  now: Date
+): boolean {
+  return current.plan.amount === 0 && !moment(requested).isBefore(now, 'day');
+}
+
+/** ¿Le quedaría al periodo en curso al menos un día si acabara en `end`? */
+export function leavesCurrentPeriod(
+  end: Date,
+  { currentPeriodStart: start }: Subscription
+): boolean {
+  return !start || moment(end).isAfter(start, 'day');
 }
 
 /**

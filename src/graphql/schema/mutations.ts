@@ -89,9 +89,11 @@ type Mutation {
     En un External Plan decide startDate, comparada por dia con X, el fin del
     ultimo periodo del miembro en ese mismo plan: en X renueva la misma
     suscripcion (code 200), aunque X ya haya pasado; despues de X crea otra, con
-    hueco; antes de X se rechaza (USER_ALREADY_ACTIVE_IN_PLAN si esta vigente).
-    Un Session Pack nunca se renueva: en X es otra suscripcion. Tambien se
-    rechaza si el siguiente periodo ya esta programado. Ver ADR 0006 y 0007.
+    hueco; antes de X se rechaza (USER_ALREADY_ACTIVE_IN_PLAN si esta vigente),
+    salvo que se confirme un Trim con confirmTrim: el periodo vigente acaba en
+    startDate, desde hoy, y ahi empieza el siguiente. Un Session Pack nunca se
+    renueva: en X, o al recortarlo, es otra suscripcion. Lo que ya hubiera
+    programado a ese plan se sustituye. Ver ADR 0006 y 0007.
     """
     createSubscription(subscription: CreateSubscriptionInput!): SubscriptionResponse!
     """

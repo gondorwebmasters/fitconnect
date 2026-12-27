@@ -290,6 +290,12 @@ input CreateSubscriptionInput {
     quantity: Int
     metadata: JSON
     startDate: String
+    """
+    El administrador acepta el Trim: si startDate cae antes del fin del periodo
+    vigente, ese periodo acaba ahi y se pierden sus dias restantes. Sin ella, esa
+    fecha es un conflicto. Exige el permiso de radicalCancelSubscription.
+    """
+    confirmTrim: Boolean
 }
 
 input UpdateSubscriptionInput {

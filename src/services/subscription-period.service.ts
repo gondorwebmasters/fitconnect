@@ -142,13 +142,15 @@ export class SubscriptionPeriodService extends BaseService {
     subscription: Subscription,
     start: Date
   ): Promise<void> {
+    const wasTrimmed = !!(await this.findTrimmedPeriod(subscription, start));
     this.setPeriod(
       subscription,
       start,
       this.calculatePeriodEnd(start, subscription.plan)
     );
     if (!this.awaitsPayment(subscription)) {
-      await this.recordStartedPeriod(subscription);
+      const period = await this.recordStartedPeriod(subscription);
+      period.originalEnd = wasTrimmed ? period.periodEnd : undefined;
       await this.realignScheduledPeriod(subscription);
     }
   }
@@ -221,6 +223,23 @@ export class SubscriptionPeriodService extends BaseService {
   }
 
   /**
+   * **Trim**: el periodo en curso acaba en `end`, antes de lo previsto, y
+   * recuerda su fin original mientras lo que le sigue se pueda anular.
+   */
+  public async trimPeriod(
+    subscription: Subscription,
+    end: Date
+  ): Promise<void> {
+    const period =
+      (await this.findCurrentPeriod(subscription)) ??
+      (await this.recordStartedPeriod(subscription));
+
+    period.originalEnd = subscription.currentPeriodEnd;
+    this.setPeriod(subscription, period.periodStart, end);
+    this.copyDates(subscription, period);
+  }
+
+  /**
    * Fin del periodo en curso sin contar un **Trim** que aún se puede deshacer:
    * el que tendría si se anulara lo programado.
    */
@@ -236,17 +255,20 @@ export class SubscriptionPeriodService extends BaseService {
    * Deshace el **Trim** del periodo en curso, si lo hay: vuelve a acabar cuando
    * iba a hacerlo. Se llama al anular lo que lo recortó, que en un **Session
    * Pack** es otra suscripción.
+   *
+   * @returns Si estaba recortado.
    */
   public async restoreOriginalEnd(
     subscription: Subscription,
     now: Date
-  ): Promise<void> {
+  ): Promise<boolean> {
     const trimmed = await this.findTrimmedPeriod(subscription, now);
-    if (!trimmed) return;
+    if (!trimmed) return false;
 
     this.setPeriod(subscription, trimmed.periodStart, trimmed.originalEnd!);
     this.copyDates(subscription, trimmed);
     trimmed.originalEnd = undefined;
+    return true;
   }
 
   /**
@@ -364,6 +386,7 @@ export class SubscriptionPeriodService extends BaseService {
     now: Date
   ): Promise<void> {
     const period = await this.findCurrentPeriod(subscription);
+    const wasTrimmed = !!(await this.findTrimmedPeriod(subscription, now));
 
     subscription.plan = newPlan;
     subscription.currentPeriodEnd = this.calculatePeriodEnd(
@@ -374,6 +397,10 @@ export class SubscriptionPeriodService extends BaseService {
 
     if (period) {
       this.copyDates(subscription, period);
+      // El fin se ha recalculado entero: anular lo programado no trae de vuelta
+      // el del plan anterior.
+      period.originalEnd =
+        wasTrimmed && newPlan.amount === 0 ? period.periodEnd : undefined;
       // Si ya lo pagó una factura es dinero cobrado: estimarlo además lo
       // contaría dos veces.
       period.referencePrice = period.invoice
@@ -391,18 +418,46 @@ export class SubscriptionPeriodService extends BaseService {
   }
 
   /**
-   * Alarga o acorta el periodo en curso; el programado se desplaza entero, para
-   * seguir empezando donde este acaba. No toca el próximo cobro: el ajuste de
-   * administrador fija ambas fechas por separado.
+   * Regala días al periodo en curso. Un **Trim** se mantiene: los días se suman
+   * también a su fin original, y no se pierden si se anula lo programado.
+   */
+  public async extendPeriod(
+    subscription: Subscription,
+    days: number,
+    now: Date
+  ): Promise<void> {
+    const trimmed = await this.findTrimmedPeriod(subscription, now);
+    const originalEnd = trimmed?.originalEnd;
+
+    await this.changePeriodEnd(
+      subscription,
+      this.addDays(subscription.currentPeriodEnd ?? now, days),
+      now
+    );
+    if (trimmed && originalEnd) {
+      trimmed.originalEnd = this.addDays(originalEnd, days);
+    }
+  }
+
+  /**
+   * Fija el fin del periodo en curso; el programado se desplaza entero, para
+   * seguir empezando donde este acaba. Es el que se conserva si después se anula
+   * lo programado, aunque el periodo estuviera recortado. No toca el próximo
+   * cobro: el ajuste de administrador fija ambas fechas por separado.
    */
   public async changePeriodEnd(
     subscription: Subscription,
-    end: Date
+    end: Date,
+    now: Date
   ): Promise<void> {
     const period = await this.findCurrentPeriod(subscription);
+    const wasTrimmed = !!(await this.findTrimmedPeriod(subscription, now));
 
     subscription.currentPeriodEnd = end;
-    if (period) period.periodEnd = end;
+    if (period) {
+      period.periodEnd = end;
+      period.originalEnd = wasTrimmed ? end : undefined;
+    }
     await this.realignScheduledPeriod(subscription);
   }
 
@@ -421,6 +476,7 @@ export class SubscriptionPeriodService extends BaseService {
         this.em.remove(period);
       } else if (period.periodStart?.getTime() === start) {
         period.periodEnd = now;
+        period.originalEnd = undefined;
       }
     }
   }

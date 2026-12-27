@@ -34,8 +34,9 @@ export class SubscriptionPeriod extends BaseEntity {
   periodEnd!: Date;
 
   /**
-   * Fin que tenía antes de un **Trim**, para restaurarlo si se anula lo
-   * programado. Sin valor ⇒ no está recortado.
+   * Fin que recupera si se anula lo programado tras un **Trim**: el que tenía,
+   * con los días que se le hayan añadido después. Si tras el recorte se ha
+   * fijado otro fin, es ese. Sin valor ⇒ no está recortado.
    */
   @Property({ type: 'datetime', nullable: true })
   originalEnd?: Date;
