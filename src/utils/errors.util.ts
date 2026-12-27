@@ -96,6 +96,10 @@ export const CONFLICT_ERRORS = {
     'User already has an active subscription to this plan',
   BACKDATED_OVERLAPS_EXISTING_ENTITLEMENT:
     'Cannot backdate this subscription: it overlaps an existing active entitlement for this user and company',
+  START_BEFORE_LAST_PERIOD_END:
+    'Cannot start before the end of the last period of this plan: those days have already been used',
+  PERIOD_ALREADY_SCHEDULED:
+    'The next period of this plan is already scheduled: at most one can be scheduled ahead',
   FUTURE_SUBSCRIPTION_BLOCKS_UNDO:
     'Cannot undo the cancellation: a future subscription to the same plan is scheduled. Annul it first.',
 } as const;

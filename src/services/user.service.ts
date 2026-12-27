@@ -1,6 +1,5 @@
 import { EntityManager, FilterQuery, QueryOrder } from '@mikro-orm/core';
 import { SqlEntityManager } from '@mikro-orm/postgresql';
-import moment from 'moment';
 
 import { Company } from '../entities/Company';
 import { Subscription, SubscriptionStatus } from '../entities/Subscription';
@@ -28,6 +27,7 @@ import { BaseService } from './base.service';
 import { CompanyService } from './company.service';
 import { CustomerService } from './customer.service';
 import { EmailService } from './email.service';
+import { liveSubscriptionFilter } from './entitlement.service';
 import { S3Service } from './s3.service';
 
 /**
@@ -832,14 +832,9 @@ export class UserService extends BaseService {
     }
 
     if (planFilter) {
-      const now = moment().toDate();
       const subscriptionFilter: any = {
         plan: planFilter.id,
-        status: {
-          $in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING],
-        },
-        currentPeriodStart: { $lte: now },
-        currentPeriodEnd: { $gte: now },
+        ...liveSubscriptionFilter(),
       };
 
       if (currentUser?.activeCompanyId) {

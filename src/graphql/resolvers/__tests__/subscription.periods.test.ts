@@ -14,10 +14,13 @@ describe('Subscription.periods and periodCount', () => {
     ...extra,
   });
 
-  async function query(items: any[]) {
+  async function query(items: any[], dates: Record<string, any> = {}) {
     const subscription = {
       id: 'sub-1',
       failedPaymentAttempts: 0,
+      status: 'active',
+      isActive: true,
+      ...dates,
       periods: { load: async () => ({ getItems: () => items }) },
     };
     const schema = makeExecutableSchema({
@@ -33,6 +36,10 @@ describe('Subscription.periods and periodCount', () => {
         getSubscription(subscriptionId: "sub-1") {
           subscription {
             periodCount
+            currentPeriodStart
+            currentPeriodEnd
+            daysUntilRenewal
+            scheduledPeriod { id periodEnd }
             periods { id origin referencePrice invoiceId }
           }
         }
@@ -80,5 +87,56 @@ describe('Subscription.periods and periodCount', () => {
     ]);
 
     expect(subscription.periodCount).toBe(0);
+  });
+
+  describe('with a renewed period', () => {
+    const FEB = new Date('2026-02-01');
+    const items = (change: string) => [
+      period('p-1', '2026-02-01', change),
+      period('p-2', change, '2026-04-20'),
+    ];
+
+    it('exposes it apart while it is scheduled', async () => {
+      const change = '2026-03-20';
+      const subscription = await query(items(change), {
+        currentPeriodStart: FEB,
+        currentPeriodEnd: new Date(change),
+      });
+
+      expect(subscription.scheduledPeriod).toEqual({
+        id: 'p-2',
+        periodEnd: new Date('2026-04-20'),
+      });
+      expect(subscription.currentPeriodEnd).toEqual(new Date(change));
+      expect(subscription.daysUntilRenewal).toBe(10);
+    });
+
+    it('reports it as current once started, before the cron moves it on', async () => {
+      const change = '2026-03-10';
+      const subscription = await query(items(change), {
+        currentPeriodStart: FEB,
+        currentPeriodEnd: new Date(change),
+      });
+
+      expect(subscription).toMatchObject({
+        scheduledPeriod: null,
+        periodCount: 2,
+        currentPeriodStart: new Date(change),
+        currentPeriodEnd: new Date('2026-04-20'),
+        daysUntilRenewal: 41,
+      });
+    });
+
+    it('is null in a Future Subscription, whose own dates say so', async () => {
+      const subscription = await query(
+        [period('p-1', '2026-04-01', '2026-05-01')],
+        {
+          currentPeriodStart: new Date('2026-04-01'),
+          currentPeriodEnd: new Date('2026-05-01'),
+        }
+      );
+
+      expect(subscription.scheduledPeriod).toBeNull();
+    });
   });
 });

@@ -1,4 +1,4 @@
-import { Subscription } from '../../entities/Subscription';
+import { daysUntil, Subscription } from '../../entities/Subscription';
 import { SubscriptionPeriod } from '../../entities/SubscriptionPeriod';
 import { SubscriptionPeriodService } from '../../services/subscription-period.service';
 import { SubscriptionService } from '../../services/subscription.service';
@@ -446,6 +446,41 @@ const periodCount = (
 ) =>
   new SubscriptionPeriodService(context.em).countStartedPeriods(subscription);
 
+const scheduledPeriod = (
+  subscription: Subscription,
+  _: any,
+  context: ContextProps
+) => new SubscriptionPeriodService(context.em).getScheduledPeriod(subscription);
+
+// Entre el cambio de periodo y el paso del cron, las fechas guardadas son aún
+// las del periodo anterior.
+const currentPeriodDates = (
+  subscription: Subscription,
+  context: ContextProps
+) =>
+  new SubscriptionPeriodService(context.em).getCurrentPeriodDates(subscription);
+
+const currentPeriodStart = async (
+  subscription: Subscription,
+  _: any,
+  context: ContextProps
+) => (await currentPeriodDates(subscription, context)).start;
+
+const currentPeriodEnd = async (
+  subscription: Subscription,
+  _: any,
+  context: ContextProps
+) => (await currentPeriodDates(subscription, context)).end;
+
+const daysUntilRenewal = async (
+  subscription: Subscription,
+  _: any,
+  context: ContextProps
+) => {
+  const { end } = await currentPeriodDates(subscription, context);
+  return daysUntil(end);
+};
+
 // ═══════════════════════════════════════════
 // EXPORT
 // ═══════════════════════════════════════════
@@ -454,6 +489,10 @@ export const subscriptionResolvers = {
   Subscription: {
     periods,
     periodCount,
+    scheduledPeriod,
+    currentPeriodStart,
+    currentPeriodEnd,
+    daysUntilRenewal,
   },
   SubscriptionPeriod: {
     invoiceId: (period: SubscriptionPeriod) => period.invoice?.id ?? null,

@@ -52,8 +52,8 @@ describe('SubscriptionService.getActiveSubscription', () => {
         return false;
       }
       if (
-        where.currentPeriodEnd?.$gte !== undefined &&
-        !(sub.currentPeriodEnd >= where.currentPeriodEnd.$gte)
+        where.$or &&
+        !(sub.currentPeriodEnd > where.$or[0].currentPeriodEnd.$gt)
       ) {
         return false;
       }

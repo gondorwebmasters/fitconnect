@@ -50,7 +50,17 @@ describe('EntitlementService.findLiveSubscription', () => {
         $in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING],
       },
       currentPeriodStart: { $lte: expect.any(Date) },
-      currentPeriodEnd: { $gte: expect.any(Date) },
+      $or: [
+        { currentPeriodEnd: { $gt: expect.any(Date) } },
+        {
+          periods: {
+            $some: {
+              periodStart: { $lte: expect.any(Date) },
+              periodEnd: { $gt: expect.any(Date) },
+            },
+          },
+        },
+      ],
     });
   });
 
@@ -149,7 +159,17 @@ describe('EntitlementService.findLiveSubscriptions', () => {
         $in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING],
       },
       currentPeriodStart: { $lte: expect.any(Date) },
-      currentPeriodEnd: { $gte: expect.any(Date) },
+      $or: [
+        { currentPeriodEnd: { $gt: expect.any(Date) } },
+        {
+          periods: {
+            $some: {
+              periodStart: { $lte: expect.any(Date) },
+              periodEnd: { $gt: expect.any(Date) },
+            },
+          },
+        },
+      ],
     });
   });
 

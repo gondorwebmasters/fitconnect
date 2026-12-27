@@ -17,6 +17,83 @@ type NewSubscriptionData = Omit<
   'currentPeriodStart' | 'currentPeriodEnd' | 'nextBillingDate'
 >;
 
+/** Fechas de un periodo. */
+export interface PeriodDates {
+  start?: Date;
+  end?: Date;
+}
+
+/** Los periodos que siguen al que dicen las fechas de la suscripción. */
+function periodsAfterCurrent(
+  subscription: Subscription,
+  periods: SubscriptionPeriod[]
+): SubscriptionPeriod[] {
+  const { currentPeriodStart: start } = subscription;
+  return start ? periods.filter(p => p.periodStart > start) : [];
+}
+
+/**
+ * El periodo programado que ya ha empezado pero que el cron aún no ha pasado a
+ * las fechas de la suscripción, si lo hay.
+ */
+function startedButNotPromoted(
+  subscription: Subscription,
+  periods: SubscriptionPeriod[],
+  now: Date
+): SubscriptionPeriod | undefined {
+  const { currentPeriodEnd: end, status } = subscription;
+  if (status === SubscriptionStatus.CANCELED || !end || end > now) {
+    return undefined;
+  }
+  return periodsAfterCurrent(subscription, periods)
+    .filter(p => p.periodStart <= now)
+    .at(-1);
+}
+
+/** Los periodos ya cargados con la suscripción; vacío si no se pidieron. */
+function loadedPeriods(subscription: Subscription): SubscriptionPeriod[] {
+  return subscription.periods?.isInitialized()
+    ? subscription.periods.getItems()
+    : [];
+}
+
+/**
+ * Hasta cuándo da acceso una suscripción, con el periodo programado incluido.
+ *
+ * @remarks Necesita `periods` populado; sin él responde con el fin del periodo
+ * en curso.
+ */
+export function accessEndOf(subscription: Subscription): Date | null {
+  const next = periodsAfterCurrent(
+    subscription,
+    loadedPeriods(subscription)
+  ).at(-1);
+  return (
+    next?.periodEnd ??
+    subscription.currentPeriodEnd ??
+    subscription.trialEnd ??
+    null
+  );
+}
+
+/** Cuándo empezó el periodo en curso. Necesita `periods` populado. */
+export function currentPeriodStartOf(
+  subscription: Subscription,
+  now = new Date()
+): Date | null {
+  const started = startedButNotPromoted(
+    subscription,
+    loadedPeriods(subscription),
+    now
+  );
+  return (
+    started?.periodStart ??
+    subscription.currentPeriodStart ??
+    subscription.trialStart ??
+    null
+  );
+}
+
 /**
  * Único dueño de las fechas de periodo de una **Subscription** y de sus
  * **Subscription Periods** (ADR 0007): nadie más escribe `currentPeriodStart`,
@@ -52,7 +129,9 @@ export class SubscriptionPeriodService extends BaseService {
         subscription,
         isBackdated
           ? SubscriptionPeriodOrigin.BACKDATED
-          : SubscriptionPeriodOrigin.SIGNUP
+          : SubscriptionPeriodOrigin.SIGNUP,
+        start,
+        end
       );
     }
     return subscription;
@@ -70,7 +149,102 @@ export class SubscriptionPeriodService extends BaseService {
     );
     if (!this.awaitsPayment(subscription)) {
       await this.recordStartedPeriod(subscription);
+      await this.realignScheduledPeriod(subscription);
     }
+  }
+
+  /**
+   * **Renewal**: añade el periodo que sigue al último, desde el mismo instante
+   * en que ese acaba. Si ya ha llegado pasa a ser el periodo en curso; si no,
+   * queda programado y las fechas de la suscripción no cambian.
+   */
+  public renew(subscription: Subscription, now: Date): SubscriptionPeriod {
+    const start = subscription.currentPeriodEnd!;
+    const end = this.calculatePeriodEnd(start, subscription.plan);
+
+    if (start <= now) this.setPeriod(subscription, start, end);
+
+    return this.createPeriod(
+      subscription,
+      SubscriptionPeriodOrigin.RENEWAL,
+      start,
+      end
+    );
+  }
+
+  /**
+   * Si el periodo programado ya ha empezado, pasa a ser el periodo en curso.
+   *
+   * @remarks Lo hace el cron, pero hasta que pase las fechas de la suscripción
+   * siguen siendo las del periodo anterior: toda operación que las lea para
+   * escribir debe llamar antes aquí.
+   *
+   * @returns Si había un periodo que empezar.
+   */
+  public async startScheduledPeriod(
+    subscription: Subscription,
+    now: Date
+  ): Promise<boolean> {
+    const { currentPeriodEnd: end } = subscription;
+    if (!end || end > now) return false;
+
+    const started = startedButNotPromoted(
+      subscription,
+      await this.findPeriods(subscription),
+      now
+    );
+    if (!started) return false;
+
+    this.setPeriod(subscription, started.periodStart, started.periodEnd);
+    return true;
+  }
+
+  /** ¿Hay ya un periodo detrás del que está en curso? */
+  public async hasNextPeriod(subscription: Subscription): Promise<boolean> {
+    const periods = await this.findPeriods(subscription);
+    return periodsAfterCurrent(subscription, periods).length > 0;
+  }
+
+  /**
+   * El periodo programado: el de una **Renewal** que aún no ha empezado.
+   *
+   * @remarks El de una **Suscripción Futura** no lo es: es su propio periodo y
+   * ya lo dicen sus fechas.
+   */
+  public async getScheduledPeriod(
+    subscription: Subscription,
+    now = new Date()
+  ): Promise<SubscriptionPeriod | null> {
+    const next = periodsAfterCurrent(
+      subscription,
+      await this.listPeriods(subscription)
+    ).at(-1);
+    return next && next.periodStart > now ? next : null;
+  }
+
+  /**
+   * Fechas del periodo en curso para mostrarlas: correctas también entre el
+   * cambio de periodo y el siguiente paso del cron.
+   */
+  public async getCurrentPeriodDates(
+    subscription: Subscription,
+    now = new Date()
+  ): Promise<PeriodDates> {
+    const stored = {
+      start: subscription.currentPeriodStart,
+      end: subscription.currentPeriodEnd,
+    };
+    const mayBeStale = subscription.isActive && stored.end && stored.end <= now;
+    if (!mayBeStale) return stored;
+
+    const started = startedButNotPromoted(
+      subscription,
+      await this.listPeriods(subscription),
+      now
+    );
+    return started
+      ? { start: started.periodStart, end: started.periodEnd }
+      : stored;
   }
 
   /**
@@ -135,7 +309,11 @@ export class SubscriptionPeriodService extends BaseService {
     if (period) this.copyDates(subscription, period);
   }
 
-  /** Pasa el periodo en curso a otro plan: mismo inicio, fin recalculado. */
+  /**
+   * Pasa el periodo en curso a otro plan: mismo inicio, fin recalculado. El
+   * programado le sigue, salvo que la plataforma cobre el plan nuevo: ahí el
+   * siguiente periodo lo abre un cobro.
+   */
   public async changePeriodPlan(
     subscription: Subscription,
     newPlan: Plan,
@@ -150,17 +328,27 @@ export class SubscriptionPeriodService extends BaseService {
     );
     subscription.nextBillingDate = subscription.currentPeriodEnd;
 
-    if (!period) return;
-    this.copyDates(subscription, period);
-    // Si ya lo pagó una factura es dinero cobrado: estimarlo además lo
-    // contaría dos veces.
-    period.referencePrice = period.invoice
-      ? undefined
-      : this.referencePriceOf(newPlan);
+    if (period) {
+      this.copyDates(subscription, period);
+      // Si ya lo pagó una factura es dinero cobrado: estimarlo además lo
+      // contaría dos veces.
+      period.referencePrice = period.invoice
+        ? undefined
+        : this.referencePriceOf(newPlan);
+    }
+
+    const next = await this.realignScheduledPeriod(subscription);
+    if (!next) return;
+    if (newPlan.amount === 0) {
+      next.referencePrice = this.referencePriceOf(newPlan);
+    } else {
+      this.em.remove(next);
+    }
   }
 
   /**
-   * Alarga o acorta el periodo en curso. No toca el próximo cobro: el ajuste de
+   * Alarga o acorta el periodo en curso; el programado se desplaza entero, para
+   * seguir empezando donde este acaba. No toca el próximo cobro: el ajuste de
    * administrador fija ambas fechas por separado.
    */
   public async changePeriodEnd(
@@ -171,23 +359,25 @@ export class SubscriptionPeriodService extends BaseService {
 
     subscription.currentPeriodEnd = end;
     if (period) period.periodEnd = end;
+    await this.realignScheduledPeriod(subscription);
   }
 
   /**
-   * **Radical Cancellation**: el periodo en curso acaba ahora. En una
-   * Suscripción Futura, que aún no ha empezado, equivale a anularlo: nunca dio
-   * acceso, así que deja de constar.
+   * **Radical Cancellation**: el periodo en curso acaba ahora. El que aún no ha
+   * empezado —el programado, o el de una Suscripción Futura— se anula: nunca
+   * dio acceso, así que deja de constar.
    */
   public async cutPeriod(subscription: Subscription, now: Date): Promise<void> {
-    const period = await this.findCurrentPeriod(subscription);
+    const start = subscription.currentPeriodStart?.getTime();
+    const periods = await this.findPeriods(subscription);
 
     subscription.currentPeriodEnd = now;
-    if (!period) return;
-
-    if (period.periodStart > now) {
-      this.em.remove(period);
-    } else {
-      period.periodEnd = now;
+    for (const period of periods) {
+      if (period.periodStart > now) {
+        this.em.remove(period);
+      } else if (period.periodStart?.getTime() === start) {
+        period.periodEnd = now;
+      }
     }
   }
 
@@ -281,18 +471,43 @@ export class SubscriptionPeriodService extends BaseService {
       subscription,
       periods.length > 0
         ? SubscriptionPeriodOrigin.RENEWAL
-        : SubscriptionPeriodOrigin.SIGNUP
+        : SubscriptionPeriodOrigin.SIGNUP,
+      start,
+      subscription.currentPeriodEnd!
     );
+  }
+
+  /**
+   * El periodo en curso ha cambiado de fin: el programado vuelve a empezar justo
+   * donde acaba, con su duración completa.
+   *
+   * @returns El programado, si lo hay.
+   */
+  private async realignScheduledPeriod(
+    subscription: Subscription
+  ): Promise<SubscriptionPeriod | undefined> {
+    const periods = await this.findPeriods(subscription);
+    const next = periodsAfterCurrent(subscription, periods).at(-1);
+    if (!next) return undefined;
+
+    next.periodStart = subscription.currentPeriodEnd!;
+    next.periodEnd = this.calculatePeriodEnd(
+      next.periodStart,
+      subscription.plan
+    );
+    return next;
   }
 
   private createPeriod(
     subscription: Subscription,
-    origin: SubscriptionPeriodOrigin
+    origin: SubscriptionPeriodOrigin,
+    start: Date,
+    end: Date
   ): SubscriptionPeriod {
     const period = this.em.create(SubscriptionPeriod, {
       subscription,
-      periodStart: subscription.currentPeriodStart!,
-      periodEnd: subscription.currentPeriodEnd!,
+      periodStart: start,
+      periodEnd: end,
       origin,
       referencePrice: this.referencePriceOf(subscription.plan),
     });

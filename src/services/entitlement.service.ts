@@ -9,6 +9,7 @@ import {
 } from '../entities/Subscription';
 
 import { BaseService } from './base.service';
+import { accessEndOf } from './subscription-period.service';
 
 /** Opciones de una consulta de Entitlement. */
 export interface FindLiveSubscriptionOptions {
@@ -102,26 +103,20 @@ export class EntitlementService extends BaseService {
   }
 
   /**
-   * Vigente = `ACTIVE`/`TRIALING` con el periodo pagado en curso ahora mismo.
+   * Vigente ahora mismo: {@link liveSubscriptionFilter} para este miembro.
    *
-   * @remarks El predicado vive aquí y no en cada lectura para que la singular y
-   * la plural no puedan divergir.
+   * @remarks El predicado vive en un solo sitio y no en cada lectura para que la
+   * singular y la plural no puedan divergir.
    *
    * @param userId - Miembro cuyo Entitlement se consulta.
    * @param companyId - Empresa, si hay alguna en scope; sin ella no se filtra.
    * @returns El `where` de la consulta.
    */
   private liveSubscriptionWhere(userId: string, companyId?: string) {
-    const now = moment().toDate();
-
     return {
       user: userId,
       ...(companyId ? { company: companyId } : {}),
-      status: {
-        $in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING],
-      },
-      currentPeriodStart: { $lte: now },
-      currentPeriodEnd: { $gte: now },
+      ...liveSubscriptionFilter(),
     };
   }
 
@@ -186,6 +181,30 @@ export class EntitlementService extends BaseService {
       ...(companyId ? { filters: false } : {}),
     };
   }
+}
+
+/**
+ * El `where` de "vigente ahora mismo": `ACTIVE`/`TRIALING` con un periodo en
+ * curso. Toda consulta que lo pregunte debe partir de aquí.
+ *
+ * @remarks El periodo en curso puede ser uno programado que ya ha empezado y que
+ * el cron todavía no ha pasado a las fechas de la suscripción: mirar solo
+ * `currentPeriodEnd` dejaría al miembro sin acceso hasta entonces (ADR 0007). El
+ * fin es exclusivo, porque es el mismo instante en que empieza el siguiente.
+ */
+export function liveSubscriptionFilter(now: Date = moment().toDate()) {
+  return {
+    status: { $in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING] },
+    currentPeriodStart: { $lte: now },
+    $or: [
+      { currentPeriodEnd: { $gt: now } },
+      {
+        periods: {
+          $some: { periodStart: { $lte: now }, periodEnd: { $gt: now } },
+        },
+      },
+    ],
+  };
 }
 
 /**
@@ -394,8 +413,8 @@ function isUnlimited(subscription: Subscription): boolean {
 }
 
 /**
- * Hasta cuándo cubre una suscripción: el fin del periodo pagado y, si no lo
- * hay, el fin del trial.
+ * Hasta cuándo cubre una suscripción: el fin de su último periodo, incluido el
+ * programado si `periods` viene populado, y si no hay ninguno, el del trial.
  *
  * @remarks Vive aquí, junto a la regla que lo usa para ordenar, porque el
  * payload de auth reporta exactamente la misma fecha: una sola definición de
@@ -406,7 +425,7 @@ function isUnlimited(subscription: Subscription): boolean {
  * @returns El fin de la cobertura, o `null` si no tiene ninguna fecha.
  */
 export function periodEndOf(subscription: Subscription): Date | null {
-  return subscription.currentPeriodEnd ?? subscription.trialEnd ?? null;
+  return accessEndOf(subscription);
 }
 
 /**

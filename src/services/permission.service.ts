@@ -29,6 +29,7 @@ import {
   periodEndOf,
   selectReportedSubscription,
 } from './entitlement.service';
+import { currentPeriodStartOf } from './subscription-period.service';
 
 interface CreatePermissionInput {
   module: PermissionModule;
@@ -84,6 +85,7 @@ export class PermissionService extends BaseService {
           'plan.planPermissions',
           'plan.planPermissions.permission',
           'plan.name',
+          'periods',
         ],
         filters: false,
       }
@@ -259,6 +261,7 @@ export class PermissionService extends BaseService {
         'plan.planPermissions',
         'plan.planPermissions.permission',
         'plan.name',
+        'periods',
       ],
     });
   }
@@ -540,6 +543,7 @@ export class PermissionService extends BaseService {
         populate: [
           'plan',
           'company',
+          'periods',
           'plan.planPermissions',
           'plan.planPermissions.permission',
         ],
@@ -825,16 +829,10 @@ export class PermissionService extends BaseService {
         subscriptionStatus: adminSubscription.status,
         subscriptionId: adminSubscription.id,
         trialEndsAt: adminSubscription.trialEnd,
-        renewsAt: adminSubscription.currentPeriodEnd,
+        renewsAt: periodEndOf(adminSubscription),
         isInTrial: adminSubscription.isInTrial,
-        startDate:
-          adminSubscription.currentPeriodStart ||
-          adminSubscription.trialStart ||
-          null,
-        endDate:
-          adminSubscription.currentPeriodEnd ||
-          adminSubscription.trialEnd ||
-          null,
+        startDate: currentPeriodStartOf(adminSubscription),
+        endDate: periodEndOf(adminSubscription),
         cancelAtPeriodEnd: adminSubscription.cancelAtPeriodEnd ?? null,
         remainingCredits: adminSubscription.remainingCredits,
         creditsTotal: adminSubscription.creditsTotal ?? null,
@@ -906,11 +904,10 @@ export class PermissionService extends BaseService {
       subscriptionStatus: subscription.status,
       subscriptionId: subscription.id,
       trialEndsAt: subscription.trialEnd,
-      renewsAt: subscription.currentPeriodEnd,
+      renewsAt: periodEndOf(subscription),
       isInTrial: subscription.isInTrial,
-      startDate:
-        subscription.currentPeriodStart || subscription.trialStart || null,
-      endDate: subscription.currentPeriodEnd || subscription.trialEnd || null,
+      startDate: currentPeriodStartOf(subscription),
+      endDate: periodEndOf(subscription),
       cancelAtPeriodEnd: subscription.cancelAtPeriodEnd ?? null,
       remainingCredits: subscription.remainingCredits,
       creditsTotal: subscription.creditsTotal ?? null,
@@ -968,7 +965,7 @@ export class PermissionService extends BaseService {
         subscriptionStatus: subscription.status,
         isInTrial: subscription.isInTrial,
         trialEndsAt: subscription.trialEnd,
-        renewsAt: subscription.currentPeriodEnd,
+        renewsAt: periodEndOf(subscription),
       });
     }
 
@@ -1037,7 +1034,7 @@ export class PermissionService extends BaseService {
         subscriptionStatus: adminSubscription.status,
         isInTrial: adminSubscription.isInTrial,
         trialEndsAt: adminSubscription.trialEnd,
-        renewsAt: adminSubscription.currentPeriodEnd,
+        renewsAt: periodEndOf(adminSubscription),
       });
     }
 

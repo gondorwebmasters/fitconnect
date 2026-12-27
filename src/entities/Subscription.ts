@@ -62,6 +62,13 @@ export enum SubscriptionAccessState {
   NONE = 'NONE',
 }
 
+/** Días que faltan hasta `end`, redondeados hacia arriba. */
+export function daysUntil(end: Date | undefined): number | null {
+  if (!end) return null;
+  const diff = end.getTime() - Date.now();
+  return Math.ceil(diff / (1000 * 60 * 60 * 24));
+}
+
 @Entity()
 @Filter({
   name: 'companyContext',
@@ -192,9 +199,6 @@ export class Subscription extends BaseEntity {
   }
 
   get daysUntilRenewal(): number | null {
-    if (!this.currentPeriodEnd) return null;
-    const now = new Date();
-    const diff = this.currentPeriodEnd.getTime() - now.getTime();
-    return Math.ceil(diff / (1000 * 60 * 60 * 24));
+    return daysUntil(this.currentPeriodEnd);
   }
 }

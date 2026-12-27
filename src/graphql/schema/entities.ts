@@ -336,6 +336,12 @@ type Subscription {
     periods: [SubscriptionPeriod!]!
     """Cuántos periodos han empezado ya."""
     periodCount: Int!
+    """
+    Periodo de una Renewal que aún no ha empezado; como máximo uno. El acceso
+    dura hasta su periodEnd: currentPeriodEnd sigue siendo el fin del periodo en
+    curso. null en una Suscripción Futura, cuyo periodo ya dicen sus fechas.
+    """
+    scheduledPeriod: SubscriptionPeriod
 }
 
 """

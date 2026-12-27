@@ -1,4 +1,4 @@
-import { EntityManager, QueryOrder } from '@mikro-orm/core';
+import { EntityManager, LockMode, QueryOrder } from '@mikro-orm/core';
 import moment from 'moment';
 
 import { Customer } from '../entities/Customer';
@@ -28,6 +28,12 @@ import {
   INTERNAL_ERRORS,
   UnauthorizedError,
 } from '../utils/errors.util';
+import {
+  classifyStart,
+  isOpen,
+  isStillLive,
+  selectLastSubscription,
+} from '../utils/subscription-start.util';
 import { sendSubscriptionExpiryWarning } from '../utils/templates.util';
 
 import { BaseService } from './base.service';
@@ -149,8 +155,8 @@ const DUNNING_CONFIG = {
  *
  * El único límite es que nunca coexistan dos suscripciones vigentes al **mismo
  * plan** (decisión 7): haría ambiguo "cuántos créditos me quedan". Se rechaza
- * en las dos rutas con `USER_ALREADY_ACTIVE_IN_PLAN`, y la forma de encadenar
- * dos periodos del mismo plan es una **Suscripción Futura**.
+ * en las dos rutas con `USER_ALREADY_ACTIVE_IN_PLAN`. Continuar un plan por
+ * tiempo sin hueco es una **Renewal** de la misma suscripción (ADR 0007).
  */
 export class SubscriptionService extends BaseService {
   private readonly entitlement: EntitlementService;
@@ -177,31 +183,27 @@ export class SubscriptionService extends BaseService {
   // ═══════════════════════════════════════════
 
   /**
-   * Crea una suscripción nueva. Punto de entrada único desde el frontend para
-   * comprar un plan, y **siempre añade** (ADR 0006, decisión 9): lo que el
-   * miembro ya sostiene a otro plan no se migra ni se cancela. Cambiar de plan
-   * es otra operación, explícita, y se pide por `changePlan`.
+   * Asigna un plan a un miembro. Punto de entrada único desde los fronts, y lo
+   * que el miembro ya sostiene a **otro** plan nunca se migra ni se cancela (ADR
+   * 0006, decisión 9): cambiar de plan se pide por `changePlan`.
    *
-   * Lo que decide la fecha de inicio, ya con el plan cargado:
+   * En un **External Plan** decide la fecha de inicio (ADR 0007). Siendo X el
+   * fin del último periodo del miembro en ese mismo plan:
    *
-   *  1. Plan gratuito con inicio en el pasado → **Suscripción Retroactiva**.
+   *  - En X, aunque ya haya pasado → **Renewal** de la misma suscripción. Un
+   *    **Session Pack** no se renueva: es otra suscripción, que empieza en X.
+   *  - Después de X → otra suscripción, con hueco (**Suscripción Futura** si aún
+   *    no ha llegado). Si ya hay una futura a ese plan, se mueve.
+   *  - Antes de X → se rechaza.
    *
-   *  2. Inicio hoy o sin fecha → se añade al **Entitlement**, salvo que el
-   *     miembro ya tenga una vigente a **ese mismo plan**
-   *     (`USER_ALREADY_ACTIVE_IN_PLAN`, decisión 7). Si lo que hay a ese plan
-   *     es una **Suscripción Futura**, se adelanta a hoy en vez de crear una
-   *     segunda.
+   * Un plan que la plataforma cobra empieza siempre hoy.
    *
-   *  3. Inicio en el futuro → **Suscripción Futura**, que es también la ruta
-   *     para encadenar dos periodos del mismo plan.
-   *
-   * @param input - Petición de compra: miembro, plan, empresa y, opcionalmente,
-   *   fecha de inicio, método de pago y días de prueba.
-   * @returns La suscripción añadida (201), o la **Suscripción Futura** que ya
-   *   había a ese plan con su fecha nueva (200).
-   * @throws ConflictError si el miembro ya sostiene una vigente a ese plan
-   *   (`USER_ALREADY_ACTIVE_IN_PLAN`). Tener una **Suscripción Futura** a otro
-   *   plan no bloquea nada: las reglas de solape son por plan (decisión 8).
+   * @param input - Petición: miembro, plan, empresa y, opcionalmente, fecha de
+   *   inicio, método de pago y días de prueba.
+   * @returns La suscripción añadida (201), o la que ya había, renovada o movida
+   *   de fecha (200).
+   * @throws ConflictError si la fecha pisa el último periodo de ese plan, o si
+   *   el siguiente ya está programado.
    * @throws BadRequestError si la fecha de inicio no le corresponde al plan
    *   (ver `validateStartDateForPlan`).
    */
@@ -214,134 +216,198 @@ export class SubscriptionService extends BaseService {
     const plan = await this.getActivePlanOrFail(input.planId);
     this.validateStartDateForPlan(plan, input.startDate);
 
-    // Suscripción Retroactiva (plan gratuito + inicio pasado): rama de
-    // cortocircuito, para que la fecha retroactiva no pueda ser reescrita
-    // silenciosamente a hoy por el resto del flujo.
-    if (this.isBackdatedFreeRequest(plan, input.startDate)) {
-      return this.createBackdatedSubscription(user, plan, input);
-    }
-
-    const companySubscriptions = await this.findActiveAndFutureSubscriptions(
+    const now = new Date();
+    const requested = moment(input.startDate ?? now)
+      .startOf('day')
+      .toDate();
+    const { all, last, future } = await this.findSubscriptionsToPlan(
       user,
-      plan
+      plan,
+      this.resolveBillingCompanyId(plan, input.companyId) ?? input.companyId,
+      now
     );
-    const startsInFuture =
-      !!input.startDate && moment(input.startDate).isAfter(moment(), 'day');
+    const outcome = classifyStart(requested, last, now);
 
-    if (startsInFuture) {
-      return this.scheduleFutureSubscription(
-        user,
-        plan,
-        input,
-        companySubscriptions
+    if (outcome.kind === 'overlap') {
+      throw new ConflictError(
+        this.isBackdated(requested)
+          ? CONFLICT_ERRORS.BACKDATED_OVERLAPS_EXISTING_ENTITLEMENT
+          : CONFLICT_ERRORS.USER_ALREADY_ACTIVE_IN_PLAN
       );
     }
-
-    const { live, scheduled } = this.findSubscriptionsToPlan(
-      companySubscriptions,
-      plan
-    );
-
-    // Decisión 7: nunca dos vigentes al mismo plan — haría ambigua la
-    // pregunta "¿cuántos créditos me quedan?" e inventaría un orden de
-    // consumo entre dos bonos idénticos.
-    if (live) {
-      throw new ConflictError(CONFLICT_ERRORS.USER_ALREADY_ACTIVE_IN_PLAN);
+    if (outcome.kind === 'rewrites') {
+      throw new ConflictError(CONFLICT_ERRORS.START_BEFORE_LAST_PERIOD_END);
+    }
+    if (outcome.kind === 'renewal') {
+      return this.renewSubscription(outcome.subscription, future, input, now);
     }
 
-    // Lo que hay a este plan es una futura y el miembro la quiere ya: se
-    // adelanta la que hay, no se crea una segunda al mismo plan.
-    if (scheduled) {
-      return this.moveFutureSubscriptionStart(scheduled, plan, input);
+    const { start } = outcome;
+    if (this.isBackdated(start)) {
+      this.assertNoOverlap(all, start, plan);
+      return this.createBackdatedSubscription(user, plan, input, start);
     }
 
-    return this.createSubscriptionFromScratch(user, plan, input);
-  }
-
-  /**
-   * Programa una **Suscripción Futura**: la petición trae una fecha de inicio
-   * posterior a hoy.
-   *
-   * @remarks Solo alcanzable con planes gratuitos — `validateStartDateForPlan`
-   * obliga a los de pago a empezar hoy.
-   *
-   * Es también la ruta para **encadenar dos periodos del mismo plan**, la
-   * única forma de tener dos bonos iguales sin solaparlos: la nueva empieza
-   * cuando acaba la vigente, que deja de renovarse. Una fecha que solape con
-   * la vigente *del mismo plan* se rechaza (decisión 7); una vigente a otro
-   * plan ni estorba ni se toca.
-   *
-   * @param user - Miembro que compra.
-   * @param plan - Plan comprado, con `company` populada.
-   * @param input - Petición de creación, con `startDate` en el futuro.
-   * @param companySubscriptions - Suscripciones activas y futuras del miembro
-   *   en la empresa del plan.
-   * @returns La suscripción programada, o la ya existente con su fecha nueva.
-   */
-  private async scheduleFutureSubscription(
-    user: User,
-    plan: Plan,
-    input: CreateSubscriptionInput,
-    companySubscriptions: Subscription[]
-  ): Promise<ServiceResponse> {
-    const start = moment(input.startDate);
-    const { live, scheduled } = this.findSubscriptionsToPlan(
-      companySubscriptions,
-      plan
-    );
-
-    // El inicio debe ser **estrictamente posterior** al fin de periodo de la
-    // vigente del mismo plan: empezar el mismo día dejaría dos vigentes
-    // idénticas durante esa jornada, que es lo que prohíbe la decisión 7 — se
-    // pida programando una futura nueva o moviendo la que ya hay.
-    if (live && !start.isAfter(moment(live.currentPeriodEnd), 'day')) {
-      throw new ConflictError(CONFLICT_ERRORS.USER_ALREADY_ACTIVE_IN_PLAN);
+    const live = last && isStillLive(last, now) ? last : undefined;
+    if (live && (await this.periods.hasNextPeriod(live))) {
+      throw new ConflictError(CONFLICT_ERRORS.PERIOD_ALREADY_SCHEDULED);
     }
 
-    // Como máximo una Suscripción Futura **por plan** (decisión 8): la que ya
-    // hay a este plan se mueve, no se duplica. Una futura a otro plan no
-    // cuenta — tener un bono en cola no puede impedir encolar una membresía.
-    if (scheduled) {
-      return this.moveFutureSubscriptionStart(scheduled, plan, input);
+    // Como máximo una Suscripción Futura **por plan** (ADR 0006, decisión 8):
+    // la que ya hay a este plan se mueve, no se duplica.
+    if (future) {
+      return this.moveFutureSubscriptionStart(future, plan, start);
     }
 
-    // La futura releva a la vigente **del mismo plan**, que deja de renovar
-    // para no solaparse con ella. Ninguna otra suscripción del Entitlement se
-    // toca: encolar un bono no puede poner a cancelar la membresía.
+    // La nueva releva a la vigente **del mismo plan**, que deja de renovar para
+    // no solaparse con ella. Ninguna otra del Entitlement se toca.
     if (live) {
       live.cancelAtPeriodEnd = true;
       this.appendHistory(
         live,
         'cancel_scheduled',
         'system',
-        `Scheduled to cancel at period end due to future subscription starting on ${start.format('YYYY-MM-DD')}`
+        `Scheduled to cancel at period end due to future subscription starting on ${moment(start).format('YYYY-MM-DD')}`
       );
-      await this.em.flush();
     }
 
-    return this.createSubscriptionFromScratch(user, plan, input);
+    return this.createSubscriptionFromScratch(user, plan, input, start);
   }
 
   /**
-   * Las suscripciones del miembro **a un plan concreto**: la vigente y la
-   * futura ya programada, como mucho una de cada.
+   * **Renewal** de un **External Plan**: el siguiente periodo empieza donde
+   * acaba el último, en la misma suscripción. Da acceso y no confirma ningún
+   * pago: no hay factura ni transacción.
+   *
+   * @remarks Bloquea la fila para que dos peticiones a la vez no añadan dos
+   * periodos: la segunda espera y ve el que ha creado la primera.
+   *
+   * @param subscription - La última suscripción al plan, vigente o **Lapsed**.
+   * @param future - La Suscripción Futura a ese plan, si la hay.
+   */
+  private async renewSubscription(
+    subscription: Subscription,
+    future: Subscription | undefined,
+    input: CreateSubscriptionInput,
+    now: Date
+  ): Promise<ServiceResponse> {
+    const start = subscription.currentPeriodEnd!;
+    const end = this.periods.calculatePeriodEnd(start, subscription.plan);
+
+    // Dejaría dos cosas programadas al mismo plan, o solapadas.
+    const collidesWithFuture =
+      !!future && (start > now || future.currentPeriodStart! < end);
+    if (collidesWithFuture) {
+      throw new ConflictError(CONFLICT_ERRORS.PERIOD_ALREADY_SCHEDULED);
+    }
+
+    await this.em.transactional(async tem => {
+      const periods = new SubscriptionPeriodService(tem);
+
+      await tem.lock(subscription, LockMode.PESSIMISTIC_WRITE);
+      if (await periods.hasNextPeriod(subscription)) {
+        throw new ConflictError(CONFLICT_ERRORS.PERIOD_ALREADY_SCHEDULED);
+      }
+
+      if (start <= now) this.reopen(subscription);
+      periods.renew(subscription, now);
+
+      subscription.metadata = {
+        ...subscription.metadata,
+        ...input.metadata,
+        history: subscription.metadata?.history,
+      };
+      this.appendHistory(
+        subscription,
+        'renewed',
+        'system',
+        `Renewed without charge from ${start.toISOString()} to ${end.toISOString()}`
+      );
+    });
+
+    return createServiceResponse(
+      200,
+      'Subscription renewed successfully',
+      true,
+      { subscription }
+    );
+  }
+
+  /** Vuelve a dar acceso con una suscripción cuyo periodo había acabado. */
+  private reopen(subscription: Subscription): void {
+    subscription.status = SubscriptionStatus.ACTIVE;
+    subscription.closingReason = undefined;
+    subscription.canceledAt = undefined;
+    subscription.endedAt = undefined;
+    subscription.failedPaymentAttempts = 0;
+    subscription.cancelAtPeriodEnd = true;
+  }
+
+  /**
+   * Si el periodo programado ya ha empezado y el cron aún no ha pasado, lo pone
+   * en curso. Toda operación que decida o escriba según el periodo debe
+   * llamarlo antes. Un trial acaba con el periodo al que pertenecía.
+   */
+  private async startScheduledPeriod(
+    subscription: Subscription,
+    now = new Date()
+  ): Promise<void> {
+    const started = await this.periods.startScheduledPeriod(subscription, now);
+    if (!started) return;
+
+    if (subscription.status === SubscriptionStatus.TRIALING) {
+      subscription.status = SubscriptionStatus.ACTIVE;
+    }
+    this.appendHistory(
+      subscription,
+      'period_started',
+      'system',
+      `The scheduled period started. It ends on ${subscription.currentPeriodEnd!.toISOString()}`
+    );
+  }
+
+  /**
+   * Las suscripciones del miembro **a un plan concreto** en una empresa: la
+   * última que ha empezado, cuyo fin de periodo es X, y la futura programada.
    *
    * @remarks Las reglas de solape razonan por plan (ADR 0006, decisión 8): una
-   * suscripción a otro plan nunca bloquea ni se ve afectada.
-   *
-   * @param companySubscriptions - Activas y futuras del miembro en la empresa.
-   * @param plan - Plan por el que se pregunta.
-   * @returns La vigente y la futura a ese plan, si las hay.
+   * suscripción a otro plan nunca bloquea ni se ve afectada. Las anuladas nunca
+   * dieron acceso, así que no cuentan.
    */
-  private findSubscriptionsToPlan(
-    companySubscriptions: Subscription[],
-    plan: Plan
-  ): { live?: Subscription; scheduled?: Subscription } {
-    const toPlan = companySubscriptions.filter(s => s.plan.id === plan.id);
+  private async findSubscriptionsToPlan(
+    user: User,
+    plan: Plan,
+    companyId: string,
+    now: Date
+  ): Promise<{
+    all: Subscription[];
+    last?: Subscription;
+    future?: Subscription;
+  }> {
+    const found = await this.em.find(
+      Subscription,
+      { user, plan, company: companyId },
+      {
+        populate: ['user', 'customer', 'plan', 'defaultPaymentMethod'],
+        filters: false,
+      }
+    );
+    const all = found.filter(
+      s =>
+        s.plan.id === plan.id &&
+        s.closingReason !== SubscriptionClosingReason.ANNULLED
+    );
+    for (const subscription of all) {
+      await this.startScheduledPeriod(subscription, now);
+    }
 
     return {
-      live: toPlan.find(s => !isFutureSubscription(s)),
-      scheduled: toPlan.find(s => isFutureSubscription(s)),
+      all,
+      last: selectLastSubscription(
+        all.filter(s => !isFutureSubscription(s, now)),
+        now
+      ),
+      future: all.find(s => isFutureSubscription(s, now) && isOpen(s)),
     };
   }
 
@@ -351,15 +417,16 @@ export class SubscriptionService extends BaseService {
    *
    * @param scheduled - La futura programada a ese plan.
    * @param plan - El plan, para recalcular el fin de periodo.
-   * @param input - Petición de creación; sin `startDate` se adelanta a hoy.
+   * @param start - Cuándo empieza ahora.
    * @returns La misma suscripción, con su periodo nuevo.
    */
   private async moveFutureSubscriptionStart(
     scheduled: Subscription,
     plan: Plan,
-    input: CreateSubscriptionInput
+    start: Date
   ): Promise<ServiceResponse> {
-    await this.updateFutureSubscriptionDate(scheduled, plan, input.startDate);
+    await this.periods.movePeriod(scheduled, plan, start);
+    await this.em.flush();
 
     return createServiceResponse(
       200,
@@ -541,6 +608,7 @@ export class SubscriptionService extends BaseService {
     this.assertBelongsToCompany(subscription, requesterCompanyId);
 
     const now = new Date();
+    await this.startScheduledPeriod(subscription, now);
     // Sobre una cerrada no se reescribe cuándo terminó.
     if (this.isClosed(subscription, now)) {
       throw new BadRequestError(BAD_REQUEST_ERRORS.SUBSCRIPTION_ALREADY_CLOSED);
@@ -612,6 +680,7 @@ export class SubscriptionService extends BaseService {
     if (!subscription) throw new NotFoundError('Subscription');
     this.assertBelongsToCompany(subscription, requesterCompanyId);
 
+    await this.startScheduledPeriod(subscription);
     if (this.isClosed(subscription)) {
       throw new BadRequestError(BAD_REQUEST_ERRORS.SUBSCRIPTION_ALREADY_CLOSED);
     }
@@ -678,6 +747,7 @@ export class SubscriptionService extends BaseService {
       );
     }
 
+    await this.startScheduledPeriod(subscription);
     subscription.status = SubscriptionStatus.PAUSED;
     subscription.nextBillingDate = undefined;
 
@@ -724,6 +794,7 @@ export class SubscriptionService extends BaseService {
     const now = new Date();
     const isFree = subscription.plan.amount === 0;
 
+    await this.startScheduledPeriod(subscription, now);
     subscription.status = SubscriptionStatus.ACTIVE;
     await this.periods.startPeriod(subscription, now);
     subscription.failedPaymentAttempts = 0;
@@ -803,6 +874,7 @@ export class SubscriptionService extends BaseService {
 
     const isFree = this.isExternalPlan(subscription.plan);
 
+    await this.startScheduledPeriod(subscription);
     if (isFree && this.isClosed(subscription)) {
       throw new BadRequestError(
         BAD_REQUEST_ERRORS.CANNOT_REACTIVATE_EXTERNAL_PLAN
@@ -947,6 +1019,7 @@ export class SubscriptionService extends BaseService {
     if (!subscription) throw new NotFoundError('Subscription');
     this.assertBelongsToCompany(subscription, requesterCompanyId);
 
+    await this.startScheduledPeriod(subscription);
     const changes: string[] = [];
 
     if (input.status !== undefined && input.status !== subscription.status) {
@@ -1107,6 +1180,7 @@ export class SubscriptionService extends BaseService {
     if (!subscription) throw new NotFoundError('Subscription');
     this.assertBelongsToCompany(subscription, requesterCompanyId);
 
+    await this.startScheduledPeriod(subscription);
     const oldEnd = subscription.currentPeriodEnd ?? new Date();
     const newEnd = this.addDays(oldEnd, days);
 
@@ -1325,7 +1399,7 @@ export class SubscriptionService extends BaseService {
     const entitlement = await this.entitlement.findLiveSubscriptions(
       userId,
       undefined,
-      { populate: ['plan', 'defaultPaymentMethod'] }
+      { populate: ['plan', 'defaultPaymentMethod', 'periods'] }
     );
     // Orden estable por fecha de inicio, el mismo que la query pedía a la base
     // de datos antes de delegar: los fronts pintan la lista tal cual.
@@ -1452,7 +1526,8 @@ export class SubscriptionService extends BaseService {
    *
    * @remarks Un **External Plan** se cierra siempre al acabar su periodo, diga
    * lo que diga `cancelAtPeriodEnd`, y nunca llega a los pasos que abren uno
-   * nuevo (fin de trial y renovación): solo un administrador lo renueva.
+   * nuevo (fin de trial y renovación): solo un administrador lo renueva. Si lo
+   * ha hecho, el periodo programado pasa a ser el periodo en curso.
    */
   public async processBillingCycle(): Promise<void> {
     console.log('[CRON] processBillingCycle — start');
@@ -1470,8 +1545,13 @@ export class SubscriptionService extends BaseService {
       { populate: ['user'] }
     );
 
-    console.log(`[CRON] ${endedSubscriptions.length} subscriptions ended`);
+    console.log(
+      `[CRON] ${endedSubscriptions.length} subscription periods ended`
+    );
     for (const sub of endedSubscriptions) {
+      await this.startScheduledPeriod(sub, now);
+      if (!this.isClosed(sub, now)) continue;
+
       this.applyCanceledTransition(sub, now, SubscriptionClosingReason.EXPIRED);
       this.appendHistory(
         sub,
@@ -1558,18 +1638,6 @@ export class SubscriptionService extends BaseService {
   // OPERACIONES DE ADMIN
   // ═══════════════════════════════════════════
 
-  private async updateFutureSubscriptionDate(
-    subscription: Subscription,
-    newPlan: Plan,
-    newStartDate?: string | Date
-  ): Promise<void> {
-    const newStart = newStartDate
-      ? moment(newStartDate).startOf('day')
-      : moment().startOf('day');
-    await this.periods.movePeriod(subscription, newPlan, newStart.toDate());
-    await this.em.flush();
-  }
-
   /**
    * Crea la suscripción desde cero, con o sin trial según el plan. Nada que
    * sustituir: lo que el miembro ya sostenga a otros planes sigue su curso.
@@ -1577,7 +1645,8 @@ export class SubscriptionService extends BaseService {
   private async createSubscriptionFromScratch(
     user: User,
     plan: Plan,
-    input: CreateSubscriptionInput
+    input: CreateSubscriptionInput,
+    baseStart: Date
   ): Promise<ServiceResponse> {
     const customer = await this.customerService.getOrCreateCustomer(user);
     const billingCompanyId = this.resolveBillingCompanyId(
@@ -1593,10 +1662,6 @@ export class SubscriptionService extends BaseService {
     const trialDays = this.isSessionPack(plan)
       ? 0
       : (input.trialPeriodDays ?? plan.trialPeriodDays ?? 0);
-    const now = moment().startOf('day').toDate();
-    const baseStart = input.startDate
-      ? moment(input.startDate).startOf('day').toDate()
-      : now;
     const isTrialing = trialDays > 0;
 
     const trialStart = isTrialing ? baseStart : undefined;
@@ -1669,29 +1734,20 @@ export class SubscriptionService extends BaseService {
    *    los absorbe el miembro: su período termina antes, no se le regalan).
    *
    * La validez del período (que aún no haya transcurrido entero) ya la
-   * garantizó validateStartDateForPlan(). Aquí solo queda la comprobación de
-   * colisión con otra suscripción **al mismo plan** del mismo usuario+empresa:
-   * una vigente a otro plan del Entitlement nunca bloquea (decisión 8).
+   * garantizó validateStartDateForPlan(), y el llamador ya ha comprobado que no
+   * colisiona con otra suscripción **al mismo plan** (assertNoOverlap).
    */
   private async createBackdatedSubscription(
     user: User,
     plan: Plan,
-    input: CreateSubscriptionInput
+    input: CreateSubscriptionInput,
+    backdatedStart: Date
   ): Promise<ServiceResponse> {
-    const backdatedStart = moment(input.startDate).startOf('day').toDate();
     const periodEnd = this.periods.calculatePeriodEnd(backdatedStart, plan);
     // input.companyId es obligatorio (validateCreateInput) y resolveBilling
     // devuelve como mínimo ese valor, así que la empresa siempre está resuelta.
     const billingCompanyId =
       this.resolveBillingCompanyId(plan, input.companyId) ?? input.companyId;
-
-    await this.assertNoOverlappingSubscriptionToPlan(
-      user,
-      billingCompanyId,
-      plan,
-      backdatedStart,
-      periodEnd
-    );
 
     const customer = await this.customerService.getOrCreateCustomer(user);
 
@@ -1738,46 +1794,39 @@ export class SubscriptionService extends BaseService {
   }
 
   /**
-   * Rechaza el backdating si existe alguna suscripción del mismo
-   * usuario+empresa **y al mismo plan** en estado ACTIVE/TRIALING/PAST_DUE/
-   * PAUSED cuyo período pagado [currentPeriodStart, currentPeriodEnd] se
-   * solape con el span completo de la nueva [start, end] (cola pasada y
-   * futura). Una suscripción CANCELED nunca bloquea (un miembro que renunció
-   * puede rellenar el hueco).
+   * Rechaza el backdating si alguna de las suscripciones del miembro **a ese
+   * mismo plan** en estado ACTIVE/TRIALING/PAST_DUE/PAUSED tiene un periodo que
+   * se solape con el de la nueva (cola pasada y futura). Una CANCELED nunca
+   * bloquea aquí: si acabó por vencer, de sus días ya se ocupa `classifyStart`.
    *
    * @remarks La pregunta es **por plan** (ADR 0006, decisión 8), no por
-   * Entitlement: lo que la regla protege es que nadie pague dos veces el mismo
-   * periodo del mismo plan. Una vigente a **otro** plan no describe ese riesgo
-   * y bloquearla impedía el caso normal —registrar un bono en efectivo a un
-   * miembro que ya tiene membresía—, que es justo para lo que existe la
-   * Suscripción Retroactiva.
+   * Entitlement: registrar un bono en efectivo a un miembro que ya tiene
+   * membresía es justo para lo que existe la Suscripción Retroactiva.
    *
-   * Dos intervalos [a1,a2] y [b1,b2] se solapan sii a1 <= b2 && b1 <= a2.
+   * El fin es exclusivo: empezar en el instante en que otra acaba no solapa.
    */
-  private async assertNoOverlappingSubscriptionToPlan(
-    user: User,
-    companyId: string,
-    plan: Plan,
+  private assertNoOverlap(
+    toSamePlan: Subscription[],
     newStart: Date,
-    newEnd: Date
-  ): Promise<void> {
-    const overlapping = await this.em.findOne(Subscription, {
-      user,
-      company: companyId,
-      plan,
-      status: {
-        $in: [
-          SubscriptionStatus.ACTIVE,
-          SubscriptionStatus.TRIALING,
-          SubscriptionStatus.PAST_DUE,
-          SubscriptionStatus.PAUSED,
-        ],
-      },
-      currentPeriodStart: { $lte: newEnd },
-      currentPeriodEnd: { $gte: newStart },
-    });
+    plan: Plan
+  ): void {
+    const newEnd = this.periods.calculatePeriodEnd(newStart, plan);
+    const blocking = [
+      SubscriptionStatus.ACTIVE,
+      SubscriptionStatus.TRIALING,
+      SubscriptionStatus.PAST_DUE,
+      SubscriptionStatus.PAUSED,
+    ];
 
-    if (overlapping) {
+    const overlaps = toSamePlan.some(
+      s =>
+        blocking.includes(s.status) &&
+        !!s.currentPeriodStart &&
+        !!s.currentPeriodEnd &&
+        s.currentPeriodStart < newEnd &&
+        newStart < s.currentPeriodEnd
+    );
+    if (overlaps) {
       throw new ConflictError(
         CONFLICT_ERRORS.BACKDATED_OVERLAPS_EXISTING_ENTITLEMENT
       );
@@ -1811,6 +1860,7 @@ export class SubscriptionService extends BaseService {
         BAD_REQUEST_ERRORS.CANNOT_CHANGE_PLAN_WITH_SESSION_PACK
       );
     }
+    await this.startScheduledPeriod(subscription, now);
 
     if (prorate) {
       await this.applyPlanChangeProration(subscription, oldPlan, newPlan, now);
@@ -2082,13 +2132,14 @@ export class SubscriptionService extends BaseService {
     if (subscription.plan.amount === 0) {
       subscription.status = SubscriptionStatus.ACTIVE;
       // Endurecemos el guard: no reescribimos las fechas a hoy salvo que el
-      // período empiece HOY. Antes se reescribía en todo lo "no futuro", lo
+      // período empiece HOY a las 00:00; un bono que releva a otro empieza a la
+      // hora en que ese acaba. Antes se reescribía en todo lo "no futuro", lo
       // que aplastaba las fechas de una Suscripción Retroactiva (inicio
       // pasado) si llegaba hasta aquí. Defensivo: la ruta dedicada de
       // backdating ni siquiera invoca attemptCharge.
       const startsToday =
         !subscription.currentPeriodStart ||
-        moment(subscription.currentPeriodStart).isSame(now, 'day');
+        moment(subscription.currentPeriodStart).isSame(now);
       if (startsToday) {
         await this.periods.startPeriod(subscription, now);
       }
@@ -2379,7 +2430,7 @@ export class SubscriptionService extends BaseService {
    *    de Suscripción Futura existente lo gestiona).
    *
    * La colisión con otras suscripciones activas NO se comprueba aquí — es
-   * asíncrona y vive en la rama de backdating de createSubscription().
+   * asíncrona y vive en createSubscription().
    */
   private validateStartDateForPlan(
     plan: Plan,
@@ -2413,20 +2464,9 @@ export class SubscriptionService extends BaseService {
     }
   }
 
-  /**
-   * ¿Esta petición es una Suscripción Retroactiva? Plan gratuito con fecha
-   * de inicio en el pasado. La validez del período ya la garantizó
-   * validateStartDateForPlan() antes de llegar aquí.
-   */
-  private isBackdatedFreeRequest(
-    plan: Plan,
-    startDate?: string | Date
-  ): boolean {
-    return (
-      plan.amount === 0 &&
-      !!startDate &&
-      moment(startDate).isBefore(moment(), 'day')
-    );
+  /** ¿Empieza antes de hoy? */
+  private isBackdated(start: Date): boolean {
+    return moment(start).isBefore(moment(), 'day');
   }
 
   private async getUserOrFail(userId: string): Promise<User> {
@@ -2538,56 +2578,6 @@ export class SubscriptionService extends BaseService {
         'This subscription does not belong to your active company'
       );
     }
-  }
-
-  /**
-   * Busca si el usuario ya tiene una suscripcion ACTIVE/TRIALING relevante
-   * para el plan que intenta crear, y decide que hacer con ella.
-   *
-   * - Plan SIN empresa (global): solo bloquea si es exactamente el mismo
-   *   plan.
-   * - Plan CON empresa: busca cualquier suscripcion activa o en trial en
-   *   esa misma empresa, sin importar el plan exacto. Esto es lo que
-   *   permite que createSubscription() la detecte y la trate como un
-   *   cambio de plan en lugar de dejar coexistir dos membresias activas
-   *   pagando a la vez en el mismo gym.
-   *
-   * IMPORTANTE: requiere que `plan` venga con 'company' populado (ver
-   * getActivePlanOrFail) - de lo contrario planCompanyId sale undefined
-   * y esta funcion compara por plan exacto en lugar de por empresa,
-   * dejando pasar el bug que origino esta correccion.
-   */
-  private async findActiveAndFutureSubscriptions(
-    user: User,
-    plan: Plan
-  ): Promise<Subscription[]> {
-    const planCompanyId = this.extractCompanyId(plan.company);
-
-    if (!planCompanyId) {
-      return this.em.find(
-        Subscription,
-        {
-          user,
-          plan,
-          status: {
-            $in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING],
-          },
-        },
-        { populate: ['plan'] }
-      );
-    }
-
-    return this.em.find(
-      Subscription,
-      {
-        user,
-        company: planCompanyId,
-        status: {
-          $in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING],
-        },
-      },
-      { populate: ['user', 'customer', 'plan', 'defaultPaymentMethod'] }
-    );
   }
 
   private async getPaymentMethodOrFail(

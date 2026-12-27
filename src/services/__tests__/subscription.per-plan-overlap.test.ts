@@ -126,37 +126,6 @@ describe('SubscriptionService — overlap rules are scoped per Plan', () => {
     return ((subscription.metadata?.history ?? []) as any[]).map(h => h.event);
   }
 
-  /**
-   * Evalúa el `where` de un `findOne(Subscription)` contra `companySubs` con
-   * los mismos predicados que la query real: empresa, **plan**, `status $in` y
-   * la intersección de intervalos. Sin el predicado de plan el test no podría
-   * distinguir "solapa con el mismo plan" de "solapa con otro".
-   */
-  function matchSubscription(where: any): any {
-    return (
-      companySubs.find(s => {
-        if (where.company && s.company !== where.company) return false;
-        if (where.plan && s.plan?.id !== where.plan.id) return false;
-        if (where.status?.$in && !where.status.$in.includes(s.status)) {
-          return false;
-        }
-        if (
-          where.currentPeriodStart?.$lte !== undefined &&
-          !(s.currentPeriodStart <= where.currentPeriodStart.$lte)
-        ) {
-          return false;
-        }
-        if (
-          where.currentPeriodEnd?.$gte !== undefined &&
-          !(s.currentPeriodEnd >= where.currentPeriodEnd.$gte)
-        ) {
-          return false;
-        }
-        return true;
-      }) ?? null
-    );
-  }
-
   beforeEach(() => {
     user = new User({} as any);
     user.id = 'user-1';
@@ -169,18 +138,22 @@ describe('SubscriptionService — overlap rules are scoped per Plan', () => {
       findOne: jest.fn((entity: any, where: any) => {
         if (entity === User) return user;
         if (entity === Plan) return planById[where.id] ?? null;
-        if (entity === Subscription) return matchSubscription(where);
         return null;
       }),
       // Las dos consultas plurales que existen: el Entitlement vigente
       // (lleva rango de periodo) y las activas/futuras de la empresa.
-      find: jest.fn(async (_entity: any, where: any) =>
-        where.currentPeriodStart ? companySubs.filter(liveNow) : companySubs
-      ),
+      find: jest.fn(async (entity: any, where: any) => {
+        if (entity !== Subscription) return [];
+        return where.currentPeriodStart
+          ? companySubs.filter(liveNow)
+          : companySubs;
+      }),
       create: jest.fn((_entity: any, data: any) => ({ ...data })),
       persist: jest.fn(),
       flush: jest.fn(async () => {}),
       refresh: jest.fn(async () => {}),
+      lock: jest.fn(async () => {}),
+      transactional: jest.fn(async (work: any) => work(mockEm)),
     };
 
     service = new SubscriptionService(mockEm as any, {} as any);
@@ -240,17 +213,32 @@ describe('SubscriptionService — overlap rules are scoped per Plan', () => {
       );
     });
 
-    it("refuses a start landing on the same plan's period end day, which would leave two live that day", async () => {
+    it('renews a time-based plan when the start lands on its period end day', async () => {
+      const premium = liveSub({ plan: PREMIUM });
+      companySubs = [premium];
+      requestedPlan = PREMIUM;
+
+      const response = await service.createSubscription(
+        buildInput({ startDate: moment(premium.currentPeriodEnd).toDate() })
+      );
+
+      expect(response.code).toBe(200);
+      expect((response as any).subscription).toBe(premium);
+    });
+
+    it('starts another pack at the instant the live one ends, so both are never live', async () => {
       const pack = liveSub({ plan: PACK });
       companySubs = [pack];
       requestedPlan = PACK;
 
-      const attempt = service.createSubscription(
+      const response = await service.createSubscription(
         buildInput({ startDate: moment(pack.currentPeriodEnd).toDate() })
       );
 
-      await expect(attempt).rejects.toThrow(
-        CONFLICT_ERRORS.USER_ALREADY_ACTIVE_IN_PLAN
+      expect(response.code).toBe(201);
+      expect((response as any).subscription).not.toBe(pack);
+      expect((response as any).subscription.currentPeriodStart).toEqual(
+        pack.currentPeriodEnd
       );
     });
 

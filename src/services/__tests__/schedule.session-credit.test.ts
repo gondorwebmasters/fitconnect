@@ -283,7 +283,7 @@ describe('ScheduleService — Session Credits', () => {
           SubscriptionStatus.TRIALING,
         ])
       );
-      expect(where.currentPeriodEnd.$gte).toBeInstanceOf(Date);
+      expect(where.$or[0].currentPeriodEnd.$gt).toBeInstanceOf(Date);
       expect(options.filters).toBe(false);
     });
 
