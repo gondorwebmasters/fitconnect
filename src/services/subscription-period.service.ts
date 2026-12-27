@@ -242,13 +242,18 @@ export class SubscriptionPeriodService extends BaseService {
     subscription: Subscription,
     now: Date
   ): Promise<boolean> {
-    const periods = await this.findPeriods(subscription);
-    const scheduled = periodsAfterCurrent(subscription, periods).filter(
-      p => p.periodStart > now
-    );
+    const scheduled = await this.findScheduledPeriods(subscription, now);
     for (const period of scheduled) this.em.remove(period);
 
     return scheduled.length > 0;
+  }
+
+  /** ¿Tiene un periodo programado que aún no ha empezado? */
+  public async hasScheduledPeriod(
+    subscription: Subscription,
+    now: Date
+  ): Promise<boolean> {
+    return (await this.findScheduledPeriods(subscription, now)).length > 0;
   }
 
   /**
@@ -692,6 +697,16 @@ export class SubscriptionPeriodService extends BaseService {
 
     const period = await this.findCurrentPeriod(subscription);
     return period?.originalEnd ? period : undefined;
+  }
+
+  private async findScheduledPeriods(
+    subscription: Subscription,
+    now: Date
+  ): Promise<SubscriptionPeriod[]> {
+    const periods = await this.findPeriods(subscription);
+    return periodsAfterCurrent(subscription, periods).filter(
+      p => p.periodStart > now
+    );
   }
 
   private findPeriods(

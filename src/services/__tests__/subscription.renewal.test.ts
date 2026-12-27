@@ -14,7 +14,9 @@ import {
   BAD_REQUEST_ERRORS,
   CONFLICT_ERRORS,
   ForbiddenError,
+  UnauthorizedError,
 } from '../../utils/errors.util';
+import { CustomerService } from '../customer.service';
 import { EntitlementService } from '../entitlement.service';
 import { PermissionService } from '../permission.service';
 import { SubscriptionService } from '../subscription.service';
@@ -1117,6 +1119,167 @@ describe('SubscriptionService — renewing at the end of the last period', () =>
     });
   });
 
+  describe('who may renew, replace what is scheduled or trim', () => {
+    const LATER = new Date(2026, 2, 28);
+    const MEMBER = {
+      id: 'user-1',
+      activeCompanyId: 'comp-1',
+      permissionNames: ['schedules:read'],
+      isSuperAdmin: false,
+    };
+    const ADMIN = {
+      ...MEMBER,
+      id: 'admin-1',
+      permissionNames: ['plans:manage'],
+    };
+
+    const assignAs = (
+      requester: Record<string, any>,
+      input: Record<string, any> = {}
+    ): Promise<any> =>
+      (subscriptionResolvers.Mutation as any).createSubscription(
+        {},
+        { subscription: { userId: 'user-1', planId: plan.id, ...input } },
+        { em, paymentProcessor: {}, currentUser: requester }
+      );
+
+    /** Los permisos que `requester` tiene en cada empresa. */
+    const grantIn = (byCompany: Record<string, string[]>) =>
+      jest
+        .spyOn(PermissionService.prototype, 'getLoginPermissionNames')
+        .mockImplementation(async (_user, company) => byCompany[company] ?? []);
+
+    beforeEach(() => {
+      // El resolver crea su propio servicio.
+      jest
+        .spyOn(CustomerService.prototype, 'getOrCreateCustomer')
+        .mockResolvedValue({ id: 'cust-1' } as any);
+    });
+
+    it.each<[string, () => Promise<any> | any, Record<string, any>]>([
+      ['renewing at X', () => hold(), { startDate: X }],
+      ['renewing at a past X', () => holdLapsed(), { startDate: PAST_X }],
+      [
+        'replacing a scheduled period',
+        async () => {
+          hold();
+          await assign(X);
+        },
+        { startDate: LATER },
+      ],
+      [
+        'moving a Future Subscription',
+        () => assign(LATER),
+        { startDate: new Date(2026, 2, 29) },
+      ],
+      [
+        'trimming',
+        () => hold(),
+        { startDate: new Date(2026, 2, 15), confirmTrim: true },
+      ],
+    ])('%s takes plans:manage', async (_name, given, input) => {
+      await given();
+      const before = JSON.stringify([
+        subscriptions.map(s => [s.id, s.status, s.metadata, periodsOf(s)]),
+      ]);
+
+      await expect(assignAs(MEMBER, input)).rejects.toBeInstanceOf(
+        ForbiddenError
+      );
+      expect(
+        JSON.stringify([
+          subscriptions.map(s => [s.id, s.status, s.metadata, periodsOf(s)]),
+        ])
+      ).toBe(before);
+
+      expect(await assignAs(ADMIN, input)).toMatchObject({ success: true });
+    });
+
+    it('confirming a Trim takes it whatever the date', async () => {
+      await expect(
+        assignAs(MEMBER, { confirmTrim: true })
+      ).rejects.toBeInstanceOf(ForbiddenError);
+      expect(subscriptions).toEqual([]);
+    });
+
+    it.each<[string, () => any, Record<string, any>]>([
+      ['a first signup', () => {}, {}],
+      ['coming back after a gap', () => holdLapsed(), {}],
+      [
+        'one that starts after the live one',
+        () => hold(),
+        { startDate: LATER },
+      ],
+      [
+        'the pack that follows the live one',
+        () => {
+          plan.sessionCount = 10;
+          hold();
+        },
+        { startDate: X },
+      ],
+    ])('%s needs none, as before', async (_name, given, input) => {
+      given();
+
+      expect(await assignAs(MEMBER, input)).toMatchObject({ code: 201 });
+    });
+
+    it('a date that is not valid is the usual conflict for anyone', async () => {
+      hold();
+
+      await expect(
+        assignAs(MEMBER, { startDate: new Date(2026, 2, 15) })
+      ).rejects.toThrow(CONFLICT_ERRORS.USER_ALREADY_ACTIVE_IN_PLAN);
+    });
+
+    it('managing another company is not enough', async () => {
+      hold();
+      const asked = grantIn({ 'comp-2': ['plans:manage'] });
+
+      await expect(
+        assignAs({ ...ADMIN, activeCompanyId: 'comp-2' }, { startDate: X })
+      ).rejects.toBeInstanceOf(ForbiddenError);
+      expect(asked).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'admin-1' }),
+        'comp-1'
+      );
+    });
+
+    it('managing the company of the plan is, whichever is active', async () => {
+      hold();
+      grantIn({ 'comp-1': ['plans:manage'] });
+
+      const response = await assignAs(
+        { ...MEMBER, activeCompanyId: 'comp-2' },
+        { startDate: X }
+      );
+
+      expect(response.code).toBe(200);
+    });
+
+    it('a super admin may anywhere', async () => {
+      hold();
+
+      const response = await assignAs(
+        {
+          ...MEMBER,
+          activeCompanyId: 'comp-2',
+          isSuperAdmin: true,
+          permissionNames: ['*:*'],
+        },
+        { startDate: X }
+      );
+
+      expect(response.code).toBe(200);
+    });
+
+    it('a request without a session is refused', async () => {
+      await expect(assignAs(null as any)).rejects.toBeInstanceOf(
+        UnauthorizedError
+      );
+    });
+  });
+
   describe('changing onto a plan that has a Future Subscription', () => {
     const FUTURE_START = new Date(2026, 2, 28);
     const live = () =>
@@ -1479,40 +1642,6 @@ describe('SubscriptionService — renewing at the end of the last period', () =>
       await assignTrimming(D);
 
       expect(future.closingReason).toBe(SubscriptionClosingReason.ANNULLED);
-      expect(periodsOf(held)).toHaveLength(2);
-    });
-
-    it('takes the permission of the Radical Cancellation', async () => {
-      const held = hold();
-      const assignAs = (permissionNames: string[], confirmTrim?: boolean) =>
-        (subscriptionResolvers.Mutation as any).createSubscription(
-          {},
-          {
-            subscription: {
-              userId: 'user-1',
-              planId: plan.id,
-              startDate: '2026-03-15',
-              confirmTrim,
-            },
-          },
-          {
-            em,
-            paymentProcessor: {},
-            currentUser: {
-              id: 'admin-1',
-              activeCompanyId: 'comp-1',
-              permissionNames,
-            },
-          }
-        );
-
-      await expect(assignAs([], true)).rejects.toBeInstanceOf(ForbiddenError);
-      await expect(assignAs([])).rejects.toThrow(
-        CONFLICT_ERRORS.USER_ALREADY_ACTIVE_IN_PLAN
-      );
-      expect(periodsOf(held)).toHaveLength(1);
-
-      await assignAs(['plans:manage'], true);
       expect(periodsOf(held)).toHaveLength(2);
     });
 

@@ -3,17 +3,14 @@ import { SubscriptionPeriod } from '../../entities/SubscriptionPeriod';
 import { SubscriptionPeriodService } from '../../services/subscription-period.service';
 import { SubscriptionService } from '../../services/subscription.service';
 import { ContextProps } from '../../types/resolvers';
+import { handleError, UnauthorizedError } from '../../utils/errors.util';
 import {
-  ForbiddenError,
-  handleError,
-  UnauthorizedError,
-} from '../../utils/errors.util';
-import {
+  hasPermissions,
   plansPermissions,
   subcriptionsPermissions,
   usersPermissions,
 } from '../../utils/permissions';
-import { hasPermissions, withPermissions } from '../middlewares/permissions';
+import { withPermissions } from '../middlewares/permissions';
 
 // ═══════════════════════════════════════════
 // QUERIES
@@ -136,24 +133,19 @@ export const createSubscription = async (
   context: ContextProps
 ) => {
   try {
-    // Un Trim quita días a un miembro: mismo permiso que cortarle el acceso.
-    if (
-      args.subscription.confirmTrim &&
-      !hasPermissions(
-        context.currentUser,
-        plansPermissions.CREATE_UPDATE_DELETE
-      )
-    ) {
-      throw new ForbiddenError();
-    }
+    if (!context.currentUser) throw new UnauthorizedError();
+
     const service = new SubscriptionService(
       context.em,
       context.paymentProcessor
     );
-    return await service.createSubscription({
-      ...args.subscription,
-      companyId: context.currentUser.activeCompanyId,
-    });
+    return await service.createSubscription(
+      {
+        ...args.subscription,
+        companyId: context.currentUser.activeCompanyId,
+      },
+      context.currentUser
+    );
   } catch (error: any) {
     return handleError(error);
   }

@@ -32,6 +32,7 @@ import {
   INTERNAL_ERRORS,
   UnauthorizedError,
 } from '../utils/errors.util';
+import { hasPermissions, plansPermissions } from '../utils/permissions';
 import { isExternalPlan } from '../utils/plan.util';
 import {
   classifyStart,
@@ -57,6 +58,7 @@ import {
 import { InvoiceService } from './invoice.service';
 import { NotificationService } from './notification.service';
 import { PaymentProcessor } from './payment-processor.interface';
+import { PermissionService } from './permission.service';
 import {
   PeriodDates,
   SubscriptionPeriodService,
@@ -113,6 +115,12 @@ export interface SubscriptionRequester {
   id: string;
   isAdmin: boolean;
 }
+
+/** Quién asigna un plan, con sus permisos en la empresa en la que opera. */
+export type AssignmentRequester = Pick<
+  CurrentUser,
+  'id' | 'activeCompanyId' | 'permissionNames' | 'isSuperAdmin'
+>;
 
 interface RadicalCancelSubscriptionInput {
   subscriptionId: string;
@@ -195,6 +203,7 @@ export class SubscriptionService extends BaseService {
   private readonly transactionService: TransactionService;
   private readonly emailService: EmailService;
   private readonly notificationService: NotificationService;
+  private readonly permissionService: PermissionService;
 
   constructor(em: EntityManager, paymentProcessor: PaymentProcessor) {
     super(em, paymentProcessor);
@@ -205,6 +214,7 @@ export class SubscriptionService extends BaseService {
     this.transactionService = new TransactionService(em, paymentProcessor);
     this.emailService = new EmailService();
     this.notificationService = new NotificationService(em);
+    this.permissionService = new PermissionService(em);
   }
 
   // ═══════════════════════════════════════════
@@ -234,28 +244,39 @@ export class SubscriptionService extends BaseService {
    *
    * Un plan que la plataforma cobra empieza siempre hoy.
    *
+   * Renovar, recortar o sustituir lo programado en un External Plan concede
+   * acceso sin cobro o quita días: exige gestionar los planes de la empresa del
+   * plan. Un alta corriente no pide permiso.
+   *
    * @param input - Petición: miembro, plan, empresa y, opcionalmente, fecha de
    *   inicio, método de pago y días de prueba.
+   * @param requester - Quién lo pide; sin él es una llamada interna de confianza.
    * @returns La suscripción añadida (201), o la que ya había, renovada o movida
    *   de fecha (200).
    * @throws ConflictError si la fecha pisa el último periodo de ese plan.
    * @throws BadRequestError si la fecha de inicio no le corresponde al plan
    *   (ver `validateStartDateForPlan`) o si un Trim dejaría sin días el periodo
    *   en curso.
+   * @throws ForbiddenError si la petición exige un permiso que no tiene; no
+   *   cambia nada.
    */
   public async createSubscription(
-    input: CreateSubscriptionInput
+    input: CreateSubscriptionInput,
+    requester?: AssignmentRequester
   ): Promise<ServiceResponse> {
     this.validateCreateInput(input);
 
     const user = await this.getUserOrFail(input.userId);
     const plan = await this.getActivePlanOrFail(input.planId);
+    if (input.confirmTrim) {
+      await this.assertManagesPlan(plan, input.companyId, requester);
+    }
     this.validateStartDateForPlan(plan, input.startDate);
 
     // Un alta con cobro no puede ir en una transacción: un rollback no
     // devolvería el dinero.
     if (!isExternalPlan(plan)) {
-      return (await this.assignPlan(user, plan, input)).response;
+      return (await this.assignPlan(user, plan, input, requester)).response;
     }
 
     const { response, redated } = await this.inTransaction(async service => {
@@ -264,7 +285,7 @@ export class SubscriptionService extends BaseService {
         plan,
         this.resolveBillingCompanyId(plan, input.companyId)
       );
-      return service.assignPlan(user, plan, input);
+      return service.assignPlan(user, plan, input, requester);
     });
 
     // Con la transacción ya confirmada: un fallo del aviso no deshace nada.
@@ -276,7 +297,8 @@ export class SubscriptionService extends BaseService {
   private async assignPlan(
     user: User,
     plan: Plan,
-    input: CreateSubscriptionInput
+    input: CreateSubscriptionInput,
+    requester?: AssignmentRequester
   ): Promise<Assignment> {
     const now = new Date();
     const requested = startOfBusinessDay(input.startDate ?? now);
@@ -309,6 +331,14 @@ export class SubscriptionService extends BaseService {
     }
     if (trims && !leavesCurrentPeriod(requested, outcome.subscription)) {
       throw new BadRequestError(BAD_REQUEST_ERRORS.TRIM_LEAVES_NO_PERIOD);
+    }
+    if (
+      isExternalPlan(plan) &&
+      (outcome.kind === 'renewal' ||
+        future ||
+        (last && (await this.periods.hasScheduledPeriod(last, now))))
+    ) {
+      await this.assertManagesPlan(plan, input.companyId, requester);
     }
     const trimEnd = trims ? requested : undefined;
     if (
@@ -3016,6 +3046,37 @@ export class SubscriptionService extends BaseService {
     }
 
     return inputCompanyId;
+  }
+
+  /**
+   * Exige gestionar los planes en la empresa del plan, que puede no ser la que
+   * el solicitante tiene activa: sus permisos en una no valen en otra.
+   */
+  private async assertManagesPlan(
+    plan: Plan,
+    inputCompanyId: string,
+    requester?: AssignmentRequester
+  ): Promise<void> {
+    if (!requester || requester.isSuperAdmin) return;
+
+    const companyId =
+      this.resolveBillingCompanyId(plan, inputCompanyId) ?? inputCompanyId;
+    const permissionNames =
+      companyId === requester.activeCompanyId
+        ? requester.permissionNames
+        : await this.permissionService.getLoginPermissionNames(
+            requester,
+            companyId
+          );
+
+    if (
+      !hasPermissions(
+        { permissionNames },
+        plansPermissions.CREATE_UPDATE_DELETE
+      )
+    ) {
+      throw new ForbiddenError();
+    }
   }
 
   /**

@@ -706,7 +706,7 @@ export class PermissionService extends BaseService {
   // ─────────────────────────────────────────────
 
   async getLoginPermissionsContext(
-    user: User,
+    user: Pick<User, 'id' | 'isSuperAdmin'>,
     companyId: string
   ): Promise<LoginPermissionsContext> {
     if (user.isSuperAdmin) {
@@ -915,7 +915,7 @@ export class PermissionService extends BaseService {
   }
 
   async getLoginPermissionNames(
-    user: User,
+    user: Pick<User, 'id' | 'isSuperAdmin'>,
     companyId: string
   ): Promise<string[]> {
     const context = await this.getLoginPermissionsContext(user, companyId);
