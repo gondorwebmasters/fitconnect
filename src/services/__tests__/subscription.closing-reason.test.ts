@@ -114,6 +114,7 @@ describe('SubscriptionService — why a subscription ended', () => {
       create: jest.fn((_entity: any, data: any) => ({ ...data })),
       persist: jest.fn(),
       flush: jest.fn(async () => {}),
+      transactional: jest.fn(async (work: any) => work(em)),
       refresh: jest.fn(async () => {}),
     };
     service = new SubscriptionService(em, {} as any);

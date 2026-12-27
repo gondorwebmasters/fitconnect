@@ -50,6 +50,7 @@ describe('SubscriptionService — cancellation seams', () => {
       }),
       find: jest.fn(async () => []),
       flush: jest.fn(async () => {}),
+      transactional: jest.fn(async (work: any) => work(mockEm)),
       refresh: jest.fn(async () => {}),
       persist: jest.fn(),
       create: jest.fn((_e: any, data: any) => ({ ...data })),

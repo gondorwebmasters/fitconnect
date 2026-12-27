@@ -306,6 +306,26 @@ export const radicalCancelSubscription = async (
   }
 };
 
+export const annulScheduledPeriod = async (
+  _: any,
+  args: { subscriptionId: string },
+  context: ContextProps
+) => {
+  try {
+    const service = new SubscriptionService(
+      context.em,
+      context.paymentProcessor
+    );
+    return await service.annulScheduledPeriod(
+      args.subscriptionId,
+      context.currentUser.id,
+      context.currentUser?.activeCompanyId
+    );
+  } catch (error: any) {
+    return handleError(error);
+  }
+};
+
 export const undoSubscriptionCancellation = async (
   _: any,
   args: { subscriptionId: string },
@@ -531,6 +551,10 @@ export const subscriptionResolvers = {
     radicalCancelSubscription: withPermissions(
       plansPermissions.CREATE_UPDATE_DELETE,
       radicalCancelSubscription
+    ),
+    annulScheduledPeriod: withPermissions(
+      plansPermissions.CREATE_UPDATE_DELETE,
+      annulScheduledPeriod
     ),
     undoSubscriptionCancellation: withPermissions(
       plansPermissions.CREATE_UPDATE_DELETE,

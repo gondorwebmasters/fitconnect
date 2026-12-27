@@ -126,6 +126,14 @@ type Mutation {
     """
     radicalCancelSubscription(input: RadicalCancelSubscriptionInput!): SubscriptionResponse!
     """
+    Anula el periodo programado (Subscription.scheduledPeriod) antes de que
+    empiece — solo admin, mismo permiso que radicalCancelSubscription. La
+    suscripcion acaba con su periodo en curso, que recupera su fin original si
+    se habia recortado. Rechazada si no hay periodo programado o ya ha empezado;
+    una suscripcion futura se anula con radicalCancelSubscription. Ver ADR 0007.
+    """
+    annulScheduledPeriod(subscriptionId: ID!): SubscriptionResponse!
+    """
     Deshace una cancelacion diferida mientras la suscripcion sigue viva: vuelve a
     renovar. Solo admin. Rechazada si hay una suscripcion futura al mismo plan
     (hay que anularla antes con radicalCancelSubscription).

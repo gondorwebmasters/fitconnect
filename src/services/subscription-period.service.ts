@@ -199,10 +199,54 @@ export class SubscriptionPeriodService extends BaseService {
     return true;
   }
 
-  /** ¿Hay ya un periodo detrás del que está en curso? */
-  public async hasNextPeriod(subscription: Subscription): Promise<boolean> {
+  /**
+   * Anula el periodo programado: nunca dio acceso, así que deja de constar.
+   *
+   * @remarks Si lo que lo programó fue un **Trim**, el periodo en curso sigue
+   * recortado: ver `restoreOriginalEnd`.
+   *
+   * @returns Si había alguno; uno que ya ha empezado no lo es.
+   */
+  public async discardScheduledPeriod(
+    subscription: Subscription,
+    now: Date
+  ): Promise<boolean> {
     const periods = await this.findPeriods(subscription);
-    return periodsAfterCurrent(subscription, periods).length > 0;
+    const scheduled = periodsAfterCurrent(subscription, periods).filter(
+      p => p.periodStart > now
+    );
+    for (const period of scheduled) this.em.remove(period);
+
+    return scheduled.length > 0;
+  }
+
+  /**
+   * Fin del periodo en curso sin contar un **Trim** que aún se puede deshacer:
+   * el que tendría si se anulara lo programado.
+   */
+  public async getUntrimmedEnd(
+    subscription: Subscription,
+    now: Date
+  ): Promise<Date | undefined> {
+    const trimmed = await this.findTrimmedPeriod(subscription, now);
+    return trimmed?.originalEnd ?? subscription.currentPeriodEnd;
+  }
+
+  /**
+   * Deshace el **Trim** del periodo en curso, si lo hay: vuelve a acabar cuando
+   * iba a hacerlo. Se llama al anular lo que lo recortó, que en un **Session
+   * Pack** es otra suscripción.
+   */
+  public async restoreOriginalEnd(
+    subscription: Subscription,
+    now: Date
+  ): Promise<void> {
+    const trimmed = await this.findTrimmedPeriod(subscription, now);
+    if (!trimmed) return;
+
+    this.setPeriod(subscription, trimmed.periodStart, trimmed.originalEnd!);
+    this.copyDates(subscription, trimmed);
+    trimmed.originalEnd = undefined;
   }
 
   /**
@@ -532,6 +576,18 @@ export class SubscriptionPeriodService extends BaseService {
 
     const periods = await this.findPeriods(subscription);
     return periods.find(p => p.periodStart?.getTime() === start);
+  }
+
+  /** El periodo en curso, si está recortado y el recorte aún no ha llegado. */
+  private async findTrimmedPeriod(
+    subscription: Subscription,
+    now: Date
+  ): Promise<SubscriptionPeriod | undefined> {
+    const { currentPeriodEnd: end } = subscription;
+    if (!end || end <= now) return undefined;
+
+    const period = await this.findCurrentPeriod(subscription);
+    return period?.originalEnd ? period : undefined;
   }
 
   private findPeriods(

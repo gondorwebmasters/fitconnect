@@ -107,6 +107,7 @@ describe('SubscriptionService — period dates left by each operation', () => {
       create: jest.fn((_entity: any, data: any) => ({ ...data })),
       persist: jest.fn(),
       flush: jest.fn(async () => {}),
+      transactional: jest.fn(async (work: any) => work(mockEm)),
       refresh: jest.fn(async () => {}),
     };
 

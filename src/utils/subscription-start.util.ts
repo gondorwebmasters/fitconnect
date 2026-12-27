@@ -40,6 +40,15 @@ export function isStillLive(subscription: Subscription, now: Date): boolean {
   return subscription.plan.amount > 0 || !isPeriodOver(subscription, now);
 }
 
+/**
+ * ¿Está aún por empezar? Mira el instante, no el día: un bono que releva a otro
+ * puede empezar más tarde hoy mismo.
+ */
+export function hasNotStarted(subscription: Subscription, now: Date): boolean {
+  const { currentPeriodStart: start } = subscription;
+  return !!start && start > now;
+}
+
 /** ¿Es una suscripción a un plan que se puede renovar? Nunca un **Session Pack**. */
 function isRenewable(subscription: Subscription): boolean {
   const { creditsTotal, plan } = subscription;
@@ -85,14 +94,17 @@ export function selectLastSubscription(
  *
  * @param requested - Inicio pedido, a las 00:00 de su día.
  * @param last - Última suscripción al plan, con su periodo en curso al día.
+ * @param lastEnd - X. Con un **Trim** que aún se puede deshacer es el fin
+ *   original, no el recortado.
  */
 export function classifyStart(
   requested: Date,
   last: Subscription | undefined,
-  now: Date
+  now: Date,
+  lastEnd = last?.currentPeriodEnd
 ): StartOutcome {
   const startsOnItsOwn: StartOutcome = { kind: 'new', start: requested };
-  if (!last?.currentPeriodEnd) return startsOnItsOwn;
+  if (!last || !lastEnd) return startsOnItsOwn;
 
   const live = isStillLive(last, now);
   if (last.plan.amount > 0) {
@@ -100,7 +112,6 @@ export function classifyStart(
   }
   if (!live && !isLapsed(last, now)) return startsOnItsOwn;
 
-  const lastEnd = last.currentPeriodEnd;
   if (moment(requested).isAfter(lastEnd, 'day')) return startsOnItsOwn;
   if (moment(requested).isBefore(lastEnd, 'day')) {
     return { kind: live ? 'overlap' : 'rewrites', subscription: last };

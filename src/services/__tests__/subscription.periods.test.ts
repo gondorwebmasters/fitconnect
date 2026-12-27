@@ -151,6 +151,7 @@ describe('SubscriptionService — Subscription Periods left by each operation', 
         stored = stored.filter(p => p !== item);
       }),
       flush: jest.fn(async () => {}),
+      transactional: jest.fn(async (work: any) => work(mockEm)),
       refresh: jest.fn(async () => {}),
     };
 

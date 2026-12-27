@@ -80,6 +80,8 @@ export const BAD_REQUEST_ERRORS = {
     'A closed subscription to an external plan cannot be reactivated. An administrator must assign the plan again.',
   EXTERNAL_PLAN_CANNOT_FORCE_RENEWAL:
     'A subscription to an external plan cannot be force-renewed: the platform does not charge for it',
+  NO_SCHEDULED_PERIOD:
+    'There is no scheduled period to annul: it has already started, or none was scheduled',
   CANNOT_CHANGE_PLAN_WITH_SESSION_PACK:
     'Plan changes into or out of a session pack are not allowed. Cancel and schedule a new subscription instead.',
   CREDIT_DELTA_INVALID: 'delta must be a non-zero integer',
@@ -98,8 +100,6 @@ export const CONFLICT_ERRORS = {
     'Cannot backdate this subscription: it overlaps an existing active entitlement for this user and company',
   START_BEFORE_LAST_PERIOD_END:
     'Cannot start before the end of the last period of this plan: those days have already been used',
-  PERIOD_ALREADY_SCHEDULED:
-    'The next period of this plan is already scheduled: at most one can be scheduled ahead',
   FUTURE_SUBSCRIPTION_BLOCKS_UNDO:
     'Cannot undo the cancellation: a future subscription to the same plan is scheduled. Annul it first.',
 } as const;
