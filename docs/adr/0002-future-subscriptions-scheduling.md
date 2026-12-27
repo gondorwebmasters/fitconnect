@@ -1,5 +1,9 @@
 # 0002-future-subscriptions-scheduling
 
+> **Reemplazado en parte por [ADR 0007](./0007-renewal-on-the-same-subscription.md)**
+> (pendiente de implementar): continuar el mismo plan sin hueco pasa a ser una
+> renovación de la misma suscripción.
+
 > **Reemplazado en parte por [ADR 0006](./0006-multiple-concurrent-subscriptions.md), decisión 8.**
 > Las decisiones 1, 2 y 3 se escribieron cuando un miembro sostenía una sola
 > suscripción, así que "la suscripción en curso" no era ambigua. Con el
