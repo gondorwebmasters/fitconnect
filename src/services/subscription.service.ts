@@ -65,10 +65,19 @@ import { NotificationService } from './notification.service';
 import { PaymentProcessor } from './payment-processor.interface';
 import { PermissionService } from './permission.service';
 import {
+  accessEndOf,
   PeriodDates,
   SubscriptionPeriodService,
 } from './subscription-period.service';
 import { TransactionService } from './transaction.service';
+
+/**
+ * Las que se cierran al acabar su periodo, en vez de renovarse solas. Lo usan
+ * el cierre y el aviso previo: no se avisa de un fin que no va a llegar.
+ */
+const ENDS_WITH_ITS_PERIOD = {
+  $or: [{ cancelAtPeriodEnd: true }, { plan: { amount: 0 } }],
+};
 
 // ─────────────────────────────────────────────
 // TIPOS DE ENTRADA
@@ -2068,7 +2077,7 @@ export class SubscriptionService extends BaseService {
         // en que terminó.
         status: { $ne: SubscriptionStatus.CANCELED },
         currentPeriodEnd: { $lte: now },
-        $or: [{ cancelAtPeriodEnd: true }, { plan: { amount: 0 } }],
+        ...ENDS_WITH_ITS_PERIOD,
       },
       { populate: ['user'] }
     );
@@ -2149,35 +2158,69 @@ export class SubscriptionService extends BaseService {
   }
 
   /**
-   * Notifica a los usuarios cuya suscripción vence mañana.
+   * Avisa a los miembros cuyo último día de acceso es mañana y no tienen nada
+   * programado que lo continúe.
+   *
+   * @remarks El fin es exclusivo: lo que acaba el 28 a las 00:00 tiene el 27
+   * como último día. `endedAt` no sirve aquí: solo la tienen las ya cerradas.
+   *
+   * @returns A cuántas suscripciones se ha avisado.
    */
   public async notifyExpiringSubscriptions(): Promise<number> {
-    const tomorrow = inBusinessZone().add(1, 'days');
-    const from = tomorrow.clone().startOf('day').toDate();
-    const to = tomorrow.clone().endOf('day').toDate();
+    const now = new Date();
+    const tomorrow = inBusinessZone(now).startOf('day').add(1, 'day');
+    const dayAfter = tomorrow.clone().add(1, 'day');
 
-    const expiringSubscriptions = await this.em.find(
+    const ending = await this.em.find(
       Subscription,
       {
-        status: SubscriptionStatus.ACTIVE,
-        endedAt: { $gte: from, $lte: to },
+        status: {
+          $in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING],
+        },
+        currentPeriodEnd: { $gt: tomorrow.toDate(), $lte: dayAfter.toDate() },
+        ...ENDS_WITH_ITS_PERIOD,
       },
-      { populate: ['user', 'user.pushTokens'], filters: false }
+      { populate: ['user', 'plan', 'company', 'periods'], filters: false }
     );
+    const expiring = await this.withoutContinuation(ending, now);
 
-    if (!expiringSubscriptions.length) {
-      console.log('[CRON] No subscriptions expiring tomorrow');
-      return 0;
-    }
+    console.log(`[CRON] ${expiring.length} subscriptions expiring tomorrow`);
+    for (const subscription of expiring) await this.notifyExpiry(subscription);
 
-    console.log(
-      `[CRON] Notifying ${expiringSubscriptions.length} expiring subscriptions`
+    return expiring.length;
+  }
+
+  /**
+   * Las que de verdad dejan al miembro sin ese plan: sin periodo programado ni
+   * **Suscripción Futura** al mismo plan. Necesita `periods` populado.
+   */
+  private async withoutContinuation(
+    ending: Subscription[],
+    now: Date
+  ): Promise<Subscription[]> {
+    const notRenewed = ending.filter(
+      s => accessEndOf(s)?.getTime() === s.currentPeriodEnd?.getTime()
     );
+    if (!notRenewed.length) return [];
 
-    await Promise.allSettled(
-      expiringSubscriptions.map(sub => this.notifyUser(sub))
+    const futures = await this.em.find(
+      Subscription,
+      {
+        user: { id: { $in: notRenewed.map(s => s.user.id) } },
+        status: {
+          $in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING],
+        },
+        currentPeriodStart: { $gt: now },
+      },
+      { filters: false }
     );
-    return expiringSubscriptions.length;
+    return notRenewed.filter(
+      s =>
+        !futures.some(
+          f =>
+            f.id !== s.id && f.user.id === s.user.id && f.plan.id === s.plan.id
+        )
+    );
   }
 
   // ═══════════════════════════════════════════
@@ -3214,31 +3257,44 @@ export class SubscriptionService extends BaseService {
     };
   }
 
-  private async notifyUser(subscription: Subscription): Promise<void> {
-    const { user } = subscription;
-    const expiryDate = subscription.endedAt?.toLocaleDateString('es-ES', {
-      day: '2-digit',
-      month: 'long',
-      year: 'numeric',
-    });
+  /** Avisa de su último día por email y por notificación, cada uno a su suerte. */
+  private async notifyExpiry(subscription: Subscription): Promise<void> {
+    const { user, plan } = subscription;
+    // El fin es exclusivo: un instante antes aún es el último día.
+    const lastDay = this.formatDay(
+      new Date(subscription.currentPeriodEnd!.getTime() - 1)
+    );
 
-    const config: EmailConfig = {
-      from: process.env.GMAIL_USER!,
-      to: user.email!,
-      subject: 'Tu suscripción está a punto de vencer',
-      html: sendSubscriptionExpiryWarning(
-        expiryDate ?? inBusinessZone().format('YYYY-MM-DD')
-      ),
-    };
-
-    await Promise.allSettled([
-      this.emailService.sendEmail(config),
+    const deliveries = [
       this.notificationService.sendToUser(
         user.id,
-        '⚠️ Suscripción por vencer',
-        `Tu suscripción vence el ${expiryDate}. Contacta con el administrador para renovarla.`
+        '⚠️ Tu suscripción está a punto de terminar',
+        `Tu último día de "${plan.name}" es el ${lastDay}. Contacta con tu gimnasio para renovarla.`,
+        { type: 'info', subscriptionId: subscription.id },
+        this.extractCompanyId(subscription.company)
       ),
-    ]);
+    ];
+    if (user.email) {
+      deliveries.push(
+        this.emailService.sendEmail({
+          from: process.env.GMAIL_USER!,
+          to: user.email,
+          subject: 'Tu suscripción está a punto de terminar',
+          html: sendSubscriptionExpiryWarning({
+            memberName: user.name?.trim(),
+            planName: plan.name,
+            gymName: subscription.company?.name?.trim(),
+            lastDay,
+          }),
+        })
+      );
+    }
+
+    for (const result of await Promise.allSettled(deliveries)) {
+      if (result.status === 'rejected') {
+        console.error('Error sending expiry notice:', result.reason);
+      }
+    }
   }
 
   /**

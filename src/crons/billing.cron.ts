@@ -41,7 +41,7 @@ export function registerBillingCrons(
 
   // ── Notificaciones de expiración ────────────────────────────────
   // Cada día a las 10:00 UTC
-  // Avisa a los usuarios cuya suscripción vence mañana.
+  // Avisa a los miembros cuyo último día de acceso es mañana.
   cron.schedule(
     '0 10 * * *',
     () =>
