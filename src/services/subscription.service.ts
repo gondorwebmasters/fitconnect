@@ -866,6 +866,10 @@ export class SubscriptionService extends BaseService {
    * CANCELED cuando currentPeriodEnd vence. No está restringido a admins: un
    * miembro puede cancelar su propia suscripción.
    *
+   * Anula también el periodo programado, si lo hay, y devuelve su fin original
+   * al que estuviera recortado. Una **Suscripción Futura** es otra suscripción:
+   * se anula aparte.
+   *
    * El campo de entrada `cancelAtPeriodEnd` está OBSOLETO y se ignora en el
    * servidor: la cancelación es siempre diferida sea cual sea su valor. Se
    * mantiene en el esquema GraphQL para que el backoffice siga funcionando sin
@@ -890,34 +894,60 @@ export class SubscriptionService extends BaseService {
     if (!subscription) throw new NotFoundError('Subscription');
     this.assertBelongsToCompany(subscription, requesterCompanyId);
     this.assertMayCancel(subscription, requester);
-    if (!subscription.isActive) {
-      throw new BadRequestError(BAD_REQUEST_ERRORS.SUBSCRIPTION_NOT_ACTIVE);
-    }
+    const actor = requester?.isAdmin ? requester.id : 'user';
+    const annulledScheduled = await this.inTransaction(async service => {
+      await service.lockWithSiblings(subscription);
+      if (!subscription.isActive) {
+        throw new BadRequestError(BAD_REQUEST_ERRORS.SUBSCRIPTION_NOT_ACTIVE);
+      }
 
-    // Cancelación siempre diferida: status y currentPeriodEnd quedan intactos.
-    subscription.cancelAtPeriodEnd = true;
-    this.appendHistory(
-      subscription,
-      'cancel_scheduled',
-      requester?.isAdmin ? requester.id : 'user',
-      `Cancellation scheduled at period end. Reason: ${input.cancellationReason ?? 'not specified'}`
-    );
+      const now = new Date();
+      await service.startScheduledPeriod(subscription, now);
 
-    if (input.cancellationReason) {
-      subscription.metadata = {
-        ...subscription.metadata,
-        cancellation_reason: input.cancellationReason,
-      };
-    }
+      // Cancelación siempre diferida: el periodo en curso se conserva entero, y
+      // lo que se anula es la **Renewal** que aún no ha empezado.
+      subscription.cancelAtPeriodEnd = true;
+      service.appendHistory(
+        subscription,
+        'cancel_scheduled',
+        actor,
+        `Cancellation scheduled at period end. Reason: ${input.cancellationReason ?? 'not specified'}`
+      );
 
-    await this.em.flush();
+      const annulled = await service.periods.discardScheduledPeriod(
+        subscription,
+        now
+      );
+      if (annulled) {
+        await service.periods.restoreOriginalEnd(subscription, now);
+        service.appendHistory(
+          subscription,
+          'scheduled_period_annulled',
+          actor,
+          `Scheduled period annulled by the cancellation. Access ends on ${subscription.currentPeriodEnd!.toISOString()}`
+        );
+      }
+
+      if (input.cancellationReason) {
+        subscription.metadata = {
+          ...subscription.metadata,
+          cancellation_reason: input.cancellationReason,
+        };
+      }
+
+      await service.em.flush();
+      return annulled;
+    });
 
     if (requester) {
+      const access = annulledScheduled
+        ? `El siguiente periodo que tenías programado se ha anulado: mantienes el acceso hasta el ${this.formatDay(subscription.currentPeriodEnd!)}.`
+        : 'Mantienes el acceso hasta el fin del periodo pagado.';
       await this.notifyMemberOfCancellationChange(
         subscription,
         requester.id,
         'Cancelación programada',
-        `Tu suscripción a "${subscription.plan.name}" se ha cancelado y no se renovará. Mantienes el acceso hasta el fin del periodo pagado.`
+        `Tu suscripción a "${subscription.plan.name}" se ha cancelado y no se renovará. ${access}`
       );
     }
 

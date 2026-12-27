@@ -946,6 +946,62 @@ describe('SubscriptionService — renewing at the end of the last period', () =>
       });
     });
 
+    describe('a deferred cancellation', () => {
+      const cancelAs = (subscription: any, requester: Record<string, any>) =>
+        service.cancelSubscription(
+          { subscriptionId: subscription.id },
+          'comp-1',
+          requester as any
+        );
+      const ADMIN = { id: 'admin-1', isAdmin: true };
+      const lastMessage = () => mockSendToUser.mock.calls.at(-1)?.[2];
+
+      it('annuls it: the access ends with the current period', async () => {
+        const held = hold();
+        await assign(X);
+
+        await cancelAs(held, ADMIN);
+
+        expect(periodsOf(held)).toEqual([[START, X]]);
+        expect(held.cancelAtPeriodEnd).toBe(true);
+        expect(held.currentPeriodEnd).toEqual(X);
+        expect(await hasAccess()).toBe(true);
+        expect(lastMessage()).toContain('hasta el 20/03/2026');
+        at(new Date(2026, 2, 21));
+        expect(await hasAccess()).toBe(false);
+      });
+
+      it('gives a trimmed period its original end back', async () => {
+        const held = holdTrimmed(new Date(2026, 2, 15));
+
+        await cancelAs(held, ADMIN);
+
+        expect(periodsOf(held)).toEqual([[START, X]]);
+        expect(held.currentPeriodEnd).toEqual(X);
+      });
+
+      it('keeps whole a period that has already started', async () => {
+        const held = hold();
+        await assign(X);
+        at(new Date(2026, 2, 21));
+
+        await cancelAs(held, ADMIN);
+
+        expect(periodsOf(held)).toHaveLength(2);
+        expect(await hasAccess()).toBe(true);
+      });
+
+      it('leaves a trimmed pack and the one that follows it alone', async () => {
+        const end = new Date(2026, 2, 15);
+        const { pack, next } = holdTrimmedPack(end);
+
+        await cancelAs(pack, ADMIN);
+
+        expect(pack.currentPeriodEnd).toEqual(end);
+        expect(next.status).toBe(SubscriptionStatus.ACTIVE);
+      });
+    });
+
     describe('annulling a Future Subscription', () => {
       const cancel = (subscription: any) =>
         service.radicalCancelSubscription(
