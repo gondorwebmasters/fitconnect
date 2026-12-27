@@ -477,8 +477,14 @@ type ReportMetrics {
     newUsersByMonth: [MonthCount!]!
     churnedUsersByMonth: [MonthCount!]!
     usersByAgeRange: [AgeRangeCount!]!
+    """Euros cobrados por la plataforma, descontados los reembolsos. No incluye External Plans."""
     totalRevenue: Float!
+    """Lo mismo por mes del cobro."""
     revenueByMonth: [MonthAmount!]!
+    """Euros estimados de External Plans según su precio orientativo. Nunca es dinero cobrado."""
+    totalEstimatedRevenue: Float!
+    """Lo mismo por mes en que empieza cada Subscription Period; los programados no cuentan."""
+    estimatedRevenueByMonth: [MonthAmount!]!
     productsSold: Int!
     promotionsApplied: Int!
     promotionsAppliedByMonth: [MonthCount!]!
