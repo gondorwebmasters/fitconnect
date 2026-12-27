@@ -1,17 +1,27 @@
 import { EntityManager, QueryOrder } from '@mikro-orm/core';
 
+import { Customer } from '../entities/Customer';
 import { Invoice } from '../entities/Invoice';
 import { PaymentMethod, PaymentMethodStatus } from '../entities/PaymentMethod';
 import { Subscription } from '../entities/Subscription';
-import { Transaction, TransactionStatus, TransactionType, } from '../entities/Transaction';
+import {
+  CHARGED_STATUSES,
+  Transaction,
+  TransactionStatus,
+  TransactionType,
+} from '../entities/Transaction';
 import { User } from '../entities/User';
 import { ServiceResponse } from '../types/common.type';
-import { BadRequestError, createServiceResponse, InternalServerError, NotFoundError, } from '../utils/errors.util';
+import {
+  BadRequestError,
+  createServiceResponse,
+  InternalServerError,
+  NotFoundError,
+} from '../utils/errors.util';
 
 import { BaseService } from './base.service';
 import { PaymentProcessor } from './payment-processor.interface';
 import { StripeConnectService } from './stripe.connect.service';
-import { Customer } from '../entities/Customer';
 
 // Porcentaje de comisión que te quedas en cada cobro de cliente a empresa (5%)
 const PLATFORM_FEE_PERCENT = 0.05;
@@ -362,9 +372,14 @@ export class TransactionService extends BaseService {
         failedTransactions: allTransactions.filter(
           t => t.status === TransactionStatus.FAILED
         ).length,
+        // Mismo criterio que el informe: un reembolso no suma, descuenta.
         totalAmount: allTransactions
-          .filter(t => t.status === TransactionStatus.SUCCEEDED)
-          .reduce((sum, t) => sum + t.amount, 0),
+          .filter(
+            t =>
+              t.type !== TransactionType.REFUND &&
+              CHARGED_STATUSES.includes(t.status)
+          )
+          .reduce((sum, t) => sum + t.amount - t.amountRefunded, 0),
         totalRefunded: allTransactions.reduce(
           (sum, t) => sum + t.amountRefunded,
           0
