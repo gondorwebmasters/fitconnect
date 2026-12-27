@@ -1117,6 +1117,207 @@ describe('SubscriptionService — renewing at the end of the last period', () =>
     });
   });
 
+  describe('changing onto a plan that has a Future Subscription', () => {
+    const FUTURE_START = new Date(2026, 2, 28);
+    const live = () =>
+      new EntitlementService(em).findLiveSubscriptions('user-1', 'comp-1');
+    const changePlan = (subscription: any, prorate = false) =>
+      service.changePlan({
+        subscriptionId: subscription.id,
+        newPlanId: plan.id,
+        prorate,
+      });
+    let held: any;
+    let future: any;
+
+    /** Vigente en otro plan, mensual; `plan` es el de destino. */
+    async function given(target: Record<string, any>) {
+      held = hold({ plan: { ...plan, id: 'plan-old' } });
+      plan = { ...plan, ...target };
+      ({ subscription: future } = await assign(FUTURE_START));
+    }
+
+    it('pushes it back when the new period would reach it', async () => {
+      await given({ interval: PlanInterval.MONTH, intervalCount: 3 });
+
+      await changePlan(held);
+
+      const end = new Date(2026, 4, 20);
+      expect(periodsOf(held)).toEqual([[START, end]]);
+      expect(periodsOf(future)).toEqual([[end, new Date(2026, 7, 20)]]);
+      for (const instant of [FUTURE_START, new Date(2026, 3, 28)]) {
+        at(instant);
+        expect(await live()).toEqual([held]);
+      }
+      at(end);
+      expect(await live()).toEqual([future]);
+    });
+
+    it('leaves it where it is when they do not meet', async () => {
+      await given({});
+
+      await changePlan(held);
+
+      expect(held.currentPeriodEnd).toEqual(X);
+      expect(future.currentPeriodStart).toEqual(FUTURE_START);
+    });
+
+    it('counts the scheduled period, which comes along to the new plan', async () => {
+      const targetPlan = plan;
+      plan = { ...plan, id: 'plan-old' };
+      held = hold();
+      await assign(X);
+      plan = targetPlan;
+      ({ subscription: future } = await assign(FUTURE_START));
+
+      await changePlan(held);
+
+      expect(periodsOf(held)).toEqual([
+        [START, X],
+        [X, X_PLUS_MONTH],
+      ]);
+      expect(future.currentPeriodStart).toEqual(X_PLUS_MONTH);
+      at(FUTURE_START);
+      expect(await live()).toEqual([held]);
+    });
+
+    it('does not move it when the charge of the change fails', async () => {
+      await given({ intervalCount: 3 });
+      plan.amount = 5000;
+      jest
+        .spyOn(SubscriptionService.prototype as any, 'applyPlanChangeProration')
+        .mockRejectedValue(new Error('card declined'));
+
+      await expect(changePlan(held, true)).rejects.toThrow('card declined');
+
+      expect(future.currentPeriodStart).toEqual(FUTURE_START);
+      expect(held.currentPeriodEnd).toEqual(X);
+    });
+  });
+
+  describe('two operations at once', () => {
+    /** Las filas que se bloquean, y si fue dentro de una transacción. */
+    let locks: { plan: string; inTransaction: boolean }[];
+
+    beforeEach(() => {
+      locks = [];
+      let inTransaction = false;
+      em.transactional.mockImplementation(async (work: any) => {
+        inTransaction = true;
+        try {
+          return await work(em);
+        } finally {
+          inTransaction = false;
+        }
+      });
+      const find = em.find.getMockImplementation();
+      em.find.mockImplementation(
+        async (entity: any, where: any, options: any) => {
+          if (options?.lockMode) {
+            locks.push({ plan: where.plan.id, inTransaction });
+          }
+          return find(entity, where);
+        }
+      );
+    });
+
+    const LOCKED = [{ plan: 'plan-monthly', inTransaction: true }];
+
+    it.each<[string, (id: string) => Promise<any>]>([
+      ['extending', id => service.extendPeriod(id, 5, 'admin-1', 'gift')],
+      [
+        'overriding the end',
+        id =>
+          service.adminOverride({
+            subscriptionId: id,
+            currentPeriodEnd: X_PLUS_MONTH,
+            reason: 'agreed',
+            adminId: 'admin-1',
+          }),
+      ],
+      ['pausing', id => service.pauseSubscription(id)],
+      ['undoing a cancellation', id => service.undoCancellation(id, 'admin-1')],
+    ])('%s waits its turn like assigning does', async (_name, operate) => {
+      const held = hold();
+
+      await operate(held.id);
+
+      expect(locks).toEqual(LOCKED);
+    });
+
+    it('resuming does too', async () => {
+      const held = hold({ status: SubscriptionStatus.PAUSED });
+
+      await service.resumeSubscription(held.id);
+
+      expect(locks).toEqual(LOCKED);
+    });
+
+    it('changing plan locks both plans, always in the same order', async () => {
+      const held = hold({ plan: { ...plan, id: 'plan-z' } });
+
+      await service.changePlan({
+        subscriptionId: held.id,
+        newPlanId: 'plan-monthly',
+      });
+
+      expect(locks).toEqual([
+        { plan: 'plan-monthly', inTransaction: true },
+        { plan: 'plan-z', inTransaction: true },
+      ]);
+    });
+
+    it('a change of plan that may charge stays out of a transaction', async () => {
+      const held = hold({ plan: { ...plan, id: 'plan-z' } });
+      plan.amount = 5000;
+
+      await service.changePlan({
+        subscriptionId: held.id,
+        newPlanId: 'plan-monthly',
+        prorate: true,
+      });
+
+      expect(em.transactional).not.toHaveBeenCalled();
+      expect(held.plan).toBe(plan);
+    });
+
+    it.each([
+      [
+        'renewed',
+        (held: any) => {
+          held.currentPeriodStart = PAST_X;
+          held.currentPeriodEnd = new Date(2026, 3, 5);
+        },
+        { status: SubscriptionStatus.ACTIVE },
+      ],
+      [
+        'radically cancelled',
+        (held: any) => {
+          held.status = SubscriptionStatus.CANCELED;
+          held.closingReason = SubscriptionClosingReason.RADICAL_CANCELLATION;
+        },
+        { closingReason: SubscriptionClosingReason.RADICAL_CANCELLATION },
+      ],
+    ])(
+      'the cron does not close one %s while it was running',
+      async (_name, change, expected) => {
+        const held = hold({ currentPeriodEnd: PAST_X });
+        const find = em.find.getMockImplementation();
+        em.find.mockImplementation(
+          async (entity: any, where: any, options: any) => {
+            // Lo que otra petición dejó escrito, visto al conseguir el bloqueo.
+            if (options?.lockMode) change(held);
+            return find(entity, where, options);
+          }
+        );
+
+        await service.processBillingCycle();
+
+        expect(held).toMatchObject(expected);
+      }
+    );
+  });
+
   describe('Trim: a confirmed start before X', () => {
     const TODAY = new Date(2026, 2, 10);
     const TODAY_PLUS_MONTH = new Date(2026, 3, 10);

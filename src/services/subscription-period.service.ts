@@ -406,12 +406,14 @@ export class SubscriptionPeriodService extends BaseService {
    * Pasa el periodo en curso a otro plan: mismo inicio, fin recalculado. El
    * programado le sigue, salvo que la plataforma cobre el plan nuevo: ahí el
    * siguiente periodo lo abre un cobro.
+   *
+   * @returns Hasta cuándo queda dando acceso, con el programado incluido.
    */
   public async changePeriodPlan(
     subscription: Subscription,
     newPlan: Plan,
     now: Date
-  ): Promise<void> {
+  ): Promise<Date> {
     const period = await this.findCurrentPeriod(subscription);
     const wasTrimmed = !!(await this.findTrimmedPeriod(subscription, now));
 
@@ -436,12 +438,13 @@ export class SubscriptionPeriodService extends BaseService {
     }
 
     const next = await this.realignScheduledPeriod(subscription);
-    if (!next) return;
-    if (isExternalPlan(newPlan)) {
-      next.referencePrice = this.referencePriceOf(newPlan);
-    } else {
+    if (!next) return subscription.currentPeriodEnd;
+    if (!isExternalPlan(newPlan)) {
       this.em.remove(next);
+      return subscription.currentPeriodEnd;
     }
+    next.referencePrice = this.referencePriceOf(newPlan);
+    return next.periodEnd;
   }
 
   /**

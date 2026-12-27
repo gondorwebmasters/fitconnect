@@ -604,6 +604,18 @@ export class SubscriptionService extends BaseService {
   }
 
   /**
+   * Bloquea y relee una suscripción junto a las demás del miembro a su plan,
+   * como hace `createSubscription`.
+   */
+  private async lockWithSiblings(subscription: Subscription): Promise<void> {
+    await this.lockSubscriptionsToPlan(
+      subscription.user,
+      subscription.plan,
+      subscription.company
+    );
+  }
+
+  /**
    * Las suscripciones del miembro **a un plan concreto** en una empresa: la
    * última que ha empezado, cuyo fin de periodo es X, y la futura programada.
    *
@@ -663,12 +675,31 @@ export class SubscriptionService extends BaseService {
   ): Promise<void> {
     if (end <= now) return;
 
+    const waiting = await this.findWaitingToPlan(
+      subscription,
+      subscription.plan,
+      now
+    );
+    await this.pushBackTo(waiting, end);
+  }
+
+  /**
+   * Las otras suscripciones del miembro a `plan` que aún no han empezado. No
+   * cambia ninguna: ver `pushBackTo`.
+   *
+   * @throws ConflictError si otra a ese plan ya está vigente.
+   */
+  private async findWaitingToPlan(
+    subscription: Subscription,
+    plan: Plan,
+    now: Date
+  ): Promise<Subscription[]> {
     const others = await this.em.find(
       Subscription,
       {
         id: { $ne: subscription.id },
         user: subscription.user,
-        plan: subscription.plan,
+        plan,
         company: subscription.company ?? null,
         status: {
           $in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING],
@@ -682,8 +713,13 @@ export class SubscriptionService extends BaseService {
         throw new ConflictError(CONFLICT_ERRORS.USER_ALREADY_ACTIVE_IN_PLAN);
       }
     }
-    for (const other of others) {
-      if (hasNotStarted(other, now) && other.currentPeriodStart! < end) {
+    return others.filter(other => hasNotStarted(other, now));
+  }
+
+  /** Retrasa hasta `end` las que iban a empezar antes. */
+  private async pushBackTo(waiting: Subscription[], end: Date): Promise<void> {
+    for (const other of waiting) {
+      if (other.currentPeriodStart! < end) {
         await this.periods.movePeriod(other, other.plan, end);
       }
     }
@@ -693,12 +729,39 @@ export class SubscriptionService extends BaseService {
    * Cambia el plan de una suscripción activa con prorrateo opcional.
    * Punto de entrada público — resuelve la suscripción por ID y delega
    * el trabajo real a executePlanChange().
+   *
+   * @remarks Una **Suscripción Futura** al plan nuevo se retrasa hasta que esta
+   * acabe, para no coincidir nunca las dos.
    */
   public async changePlan(input: ChangePlanInput): Promise<ServiceResponse> {
     const { subscription, newPlan } =
       await this.resolveChangePlanTargets(input);
 
-    return this.executePlanChange(subscription, newPlan, input.prorate);
+    // Con prorrateo hacia un plan cobrado puede haber un cobro, que un rollback
+    // no devolvería: va sin transacción, y por tanto sin bloqueo.
+    if (input.prorate && !isExternalPlan(newPlan)) {
+      return this.executePlanChange(subscription, newPlan, true);
+    }
+
+    return this.inTransaction(async service => {
+      // En orden fijo, para que dos cambios cruzados no se bloqueen entre sí.
+      const plans = [subscription.plan, newPlan].sort((a, b) =>
+        a.id < b.id ? -1 : 1
+      );
+      for (const plan of plans) {
+        await service.lockSubscriptionsToPlan(
+          subscription.user,
+          plan,
+          subscription.company
+        );
+      }
+      const locked = await service.resolveChangePlanTargets(input);
+      return service.executePlanChange(
+        locked.subscription,
+        locked.newPlan,
+        input.prorate
+      );
+    });
   }
 
   /**
@@ -962,11 +1025,7 @@ export class SubscriptionService extends BaseService {
     this.assertBelongsToCompany(subscription, requesterCompanyId);
 
     const wasTrimmed = await this.inTransaction(async service => {
-      await service.lockSubscriptionsToPlan(
-        subscription.user,
-        subscription.plan,
-        subscription.company
-      );
+      await service.lockWithSiblings(subscription);
       const now = new Date();
       if (!(await service.periods.discardScheduledPeriod(subscription, now))) {
         throw new BadRequestError(BAD_REQUEST_ERRORS.NO_SCHEDULED_PERIOD);
@@ -1019,33 +1078,44 @@ export class SubscriptionService extends BaseService {
     if (!subscription) throw new NotFoundError('Subscription');
     this.assertBelongsToCompany(subscription, requesterCompanyId);
 
-    await this.startScheduledPeriod(subscription);
-    if (isClosed(subscription, new Date())) {
-      throw new BadRequestError(BAD_REQUEST_ERRORS.SUBSCRIPTION_ALREADY_CLOSED);
-    }
-    if (!subscription.cancelAtPeriodEnd) {
-      throw new BadRequestError(BAD_REQUEST_ERRORS.CANCELLATION_NOT_SCHEDULED);
-    }
+    await this.inTransaction(async service => {
+      await service.lockWithSiblings(subscription);
+      await service.startScheduledPeriod(subscription);
+      if (isClosed(subscription, new Date())) {
+        throw new BadRequestError(
+          BAD_REQUEST_ERRORS.SUBSCRIPTION_ALREADY_CLOSED
+        );
+      }
+      if (!subscription.cancelAtPeriodEnd) {
+        throw new BadRequestError(
+          BAD_REQUEST_ERRORS.CANCELLATION_NOT_SCHEDULED
+        );
+      }
 
-    const samePlan = await this.em.find(Subscription, {
-      id: { $ne: subscription.id },
-      user: subscription.user,
-      plan: subscription.plan,
-      status: { $in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING] },
+      const samePlan = await service.em.find(Subscription, {
+        id: { $ne: subscription.id },
+        user: subscription.user,
+        plan: subscription.plan,
+        status: {
+          $in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING],
+        },
+      });
+      if (samePlan.some(s => isFutureSubscription(s))) {
+        throw new ConflictError(
+          CONFLICT_ERRORS.FUTURE_SUBSCRIPTION_BLOCKS_UNDO
+        );
+      }
+
+      subscription.cancelAtPeriodEnd = false;
+      service.appendHistory(
+        subscription,
+        'cancel_undone',
+        adminId,
+        '[ADMIN] Scheduled cancellation withdrawn: the subscription renews again'
+      );
+
+      await service.em.flush();
     });
-    if (samePlan.some(s => isFutureSubscription(s))) {
-      throw new ConflictError(CONFLICT_ERRORS.FUTURE_SUBSCRIPTION_BLOCKS_UNDO);
-    }
-
-    subscription.cancelAtPeriodEnd = false;
-    this.appendHistory(
-      subscription,
-      'cancel_undone',
-      adminId,
-      '[ADMIN] Scheduled cancellation withdrawn: the subscription renews again'
-    );
-
-    await this.em.flush();
 
     await this.notifyMemberOfCancellationChange(
       subscription,
@@ -1080,24 +1150,27 @@ export class SubscriptionService extends BaseService {
 
     if (!subscription) throw new NotFoundError('Subscription');
     this.assertBelongsToCompany(subscription, requesterCompanyId);
-    if (!subscription.isActive) {
-      throw new BadRequestError(
-        BAD_REQUEST_ERRORS.ONLY_ACTIVE_SUBSCRIPTIONS_CAN_BE_PAUSED
+    await this.inTransaction(async service => {
+      await service.lockWithSiblings(subscription);
+      if (!subscription.isActive) {
+        throw new BadRequestError(
+          BAD_REQUEST_ERRORS.ONLY_ACTIVE_SUBSCRIPTIONS_CAN_BE_PAUSED
+        );
+      }
+
+      await service.startScheduledPeriod(subscription);
+      subscription.status = SubscriptionStatus.PAUSED;
+      subscription.nextBillingDate = undefined;
+
+      service.appendHistory(
+        subscription,
+        'paused',
+        'user',
+        'Subscription paused by user'
       );
-    }
 
-    await this.startScheduledPeriod(subscription);
-    subscription.status = SubscriptionStatus.PAUSED;
-    subscription.nextBillingDate = undefined;
-
-    this.appendHistory(
-      subscription,
-      'paused',
-      'user',
-      'Subscription paused by user'
-    );
-
-    await this.em.flush();
+      await service.em.flush();
+    });
 
     return createServiceResponse(
       200,
@@ -1127,34 +1200,36 @@ export class SubscriptionService extends BaseService {
 
     if (!subscription) throw new NotFoundError('Subscription');
     this.assertBelongsToCompany(subscription, requesterCompanyId);
-    if (subscription.status !== SubscriptionStatus.PAUSED) {
-      throw new BadRequestError(BAD_REQUEST_ERRORS.SUBSCRIPTION_NOT_PAUSED);
-    }
-
     const now = new Date();
-    const isFree = isExternalPlan(subscription.plan);
+    await this.inTransaction(async service => {
+      await service.lockWithSiblings(subscription);
+      if (subscription.status !== SubscriptionStatus.PAUSED) {
+        throw new BadRequestError(BAD_REQUEST_ERRORS.SUBSCRIPTION_NOT_PAUSED);
+      }
 
-    await this.startScheduledPeriod(subscription, now);
-    await this.makeRoomUntil(
-      subscription,
-      this.periods.calculatePeriodEnd(now, subscription.plan),
-      now
-    );
-    subscription.status = SubscriptionStatus.ACTIVE;
-    await this.periods.resumePeriod(subscription, now);
-    subscription.failedPaymentAttempts = 0;
+      await service.startScheduledPeriod(subscription, now);
+      await service.makeRoomUntil(
+        subscription,
+        service.periods.calculatePeriodEnd(now, subscription.plan),
+        now
+      );
+      subscription.status = SubscriptionStatus.ACTIVE;
+      await service.periods.resumePeriod(subscription, now);
+      subscription.failedPaymentAttempts = 0;
 
-    this.appendHistory(
-      subscription,
-      'resumed',
-      'user',
-      'Subscription resumed by user'
-    );
+      service.appendHistory(
+        subscription,
+        'resumed',
+        'user',
+        'Subscription resumed by user'
+      );
 
-    await this.em.flush();
+      await service.em.flush();
+    });
 
+    // Fuera de la transacción: un rollback no devolvería el cobro.
     if (
-      !isFree &&
+      !isExternalPlan(subscription.plan) &&
       subscription.currentPeriodEnd &&
       subscription.currentPeriodEnd < now
     ) {
@@ -1364,83 +1439,87 @@ export class SubscriptionService extends BaseService {
     if (!subscription) throw new NotFoundError('Subscription');
     this.assertBelongsToCompany(subscription, requesterCompanyId);
 
-    const now = new Date();
-    await this.startScheduledPeriod(subscription, now);
-    if (
-      input.currentPeriodEnd !== undefined &&
-      isOpen({ status: input.status ?? subscription.status })
-    ) {
-      await this.makeRoomUntil(subscription, input.currentPeriodEnd, now);
-    }
-    const changes: string[] = [];
+    const changes = await this.inTransaction(async service => {
+      await service.lockWithSiblings(subscription);
+      const now = new Date();
+      await service.startScheduledPeriod(subscription, now);
+      if (
+        input.currentPeriodEnd !== undefined &&
+        isOpen({ status: input.status ?? subscription.status })
+      ) {
+        await service.makeRoomUntil(subscription, input.currentPeriodEnd, now);
+      }
+      const changes: string[] = [];
 
-    if (input.status !== undefined && input.status !== subscription.status) {
-      // adminOverride ya NO puede transicionar a CANCELED: consolidamos todas
-      // las rutas hacia CANCELED en el CRON (diferida) y la cancelación radical
-      // de admin, de modo que el invariante CANCELED ⇒ período terminado se
-      // mantenga por construcción. Ver ADR 0003 y radicalCancelSubscription.
-      if (input.status === SubscriptionStatus.CANCELED) {
-        throw new BadRequestError(
-          BAD_REQUEST_ERRORS.ADMIN_OVERRIDE_CANNOT_CANCEL
+      if (input.status !== undefined && input.status !== subscription.status) {
+        // adminOverride ya NO puede transicionar a CANCELED: consolidamos todas
+        // las rutas hacia CANCELED en el CRON (diferida) y la cancelación radical
+        // de admin, de modo que el invariante CANCELED ⇒ período terminado se
+        // mantenga por construcción. Ver ADR 0003 y radicalCancelSubscription.
+        if (input.status === SubscriptionStatus.CANCELED) {
+          throw new BadRequestError(
+            BAD_REQUEST_ERRORS.ADMIN_OVERRIDE_CANNOT_CANCEL
+          );
+        }
+
+        const oldStatus = subscription.status;
+        subscription.status = input.status;
+        // Nunca se llega aquí hacia CANCELED: deja de estar cerrada.
+        subscription.closingReason = undefined;
+
+        if (input.status === SubscriptionStatus.ACTIVE) {
+          subscription.canceledAt = undefined;
+          subscription.endedAt = undefined;
+        }
+
+        changes.push(`status: ${oldStatus} → ${input.status}`);
+      }
+
+      if (input.currentPeriodEnd !== undefined) {
+        const old = subscription.currentPeriodEnd?.toISOString() ?? 'none';
+        await service.periods.changePeriodEnd(
+          subscription,
+          input.currentPeriodEnd,
+          now
+        );
+        changes.push(
+          `currentPeriodEnd: ${old} → ${input.currentPeriodEnd.toISOString()}`
         );
       }
 
-      const oldStatus = subscription.status;
-      subscription.status = input.status;
-      // Nunca se llega aquí hacia CANCELED: deja de estar cerrada.
-      subscription.closingReason = undefined;
-
-      if (input.status === SubscriptionStatus.ACTIVE) {
-        subscription.canceledAt = undefined;
-        subscription.endedAt = undefined;
+      if (input.nextBillingDate !== undefined) {
+        const old = subscription.nextBillingDate?.toISOString() ?? 'none';
+        subscription.nextBillingDate = input.nextBillingDate;
+        changes.push(
+          `nextBillingDate: ${old} → ${input.nextBillingDate.toISOString()}`
+        );
       }
 
-      changes.push(`status: ${oldStatus} → ${input.status}`);
-    }
+      if (input.resetFailedAttempts) {
+        changes.push(
+          `failedPaymentAttempts: ${subscription.failedPaymentAttempts} → 0`
+        );
+        subscription.failedPaymentAttempts = 0;
+      }
 
-    if (input.currentPeriodEnd !== undefined) {
-      const old = subscription.currentPeriodEnd?.toISOString() ?? 'none';
-      await this.periods.changePeriodEnd(
+      if (changes.length === 0) {
+        throw new BadRequestError(BAD_REQUEST_ERRORS.ADMIN_OVERRIDE_NO_CHANGES);
+      }
+
+      if (input.status === SubscriptionStatus.ACTIVE) {
+        await service.periods.recordGrantedPeriod(subscription);
+      }
+
+      service.appendHistory(
         subscription,
-        input.currentPeriodEnd,
-        now
+        'admin_override',
+        input.adminId,
+        `[ADMIN] ${input.reason} — Changes: ${changes.join(', ')}`
       );
-      changes.push(
-        `currentPeriodEnd: ${old} → ${input.currentPeriodEnd.toISOString()}`
-      );
-    }
 
-    if (input.nextBillingDate !== undefined) {
-      const old = subscription.nextBillingDate?.toISOString() ?? 'none';
-      subscription.nextBillingDate = input.nextBillingDate;
-      changes.push(
-        `nextBillingDate: ${old} → ${input.nextBillingDate.toISOString()}`
-      );
-    }
-
-    if (input.resetFailedAttempts) {
-      changes.push(
-        `failedPaymentAttempts: ${subscription.failedPaymentAttempts} → 0`
-      );
-      subscription.failedPaymentAttempts = 0;
-    }
-
-    if (changes.length === 0) {
-      throw new BadRequestError(BAD_REQUEST_ERRORS.ADMIN_OVERRIDE_NO_CHANGES);
-    }
-
-    if (input.status === SubscriptionStatus.ACTIVE) {
-      await this.periods.recordGrantedPeriod(subscription);
-    }
-
-    this.appendHistory(
-      subscription,
-      'admin_override',
-      input.adminId,
-      `[ADMIN] ${input.reason} — Changes: ${changes.join(', ')}`
-    );
-
-    await this.em.flush();
+      await service.em.flush();
+      return changes;
+    });
 
     return createServiceResponse(
       200,
@@ -1540,30 +1619,38 @@ export class SubscriptionService extends BaseService {
     if (!subscription) throw new NotFoundError('Subscription');
     this.assertBelongsToCompany(subscription, requesterCompanyId);
 
-    const now = new Date();
-    await this.startScheduledPeriod(subscription, now);
-    if (
-      subscription.status === SubscriptionStatus.CANCELED ||
-      (isExternalPlan(subscription.plan) && isClosed(subscription, now))
-    ) {
-      throw new BadRequestError(BAD_REQUEST_ERRORS.SUBSCRIPTION_ALREADY_CLOSED);
-    }
-    const newEnd = this.addDays(subscription.currentPeriodEnd ?? now, days);
-    if (isOpen(subscription)) {
-      await this.makeRoomUntil(subscription, newEnd, now);
-    }
+    await this.inTransaction(async service => {
+      await service.lockWithSiblings(subscription);
+      const now = new Date();
+      await service.startScheduledPeriod(subscription, now);
+      if (
+        subscription.status === SubscriptionStatus.CANCELED ||
+        (isExternalPlan(subscription.plan) && isClosed(subscription, now))
+      ) {
+        throw new BadRequestError(
+          BAD_REQUEST_ERRORS.SUBSCRIPTION_ALREADY_CLOSED
+        );
+      }
+      const newEnd = service.addDays(
+        subscription.currentPeriodEnd ?? now,
+        days
+      );
+      if (isOpen(subscription)) {
+        await service.makeRoomUntil(subscription, newEnd, now);
+      }
 
-    await this.periods.extendPeriod(subscription, days, now);
-    subscription.nextBillingDate = newEnd;
+      await service.periods.extendPeriod(subscription, days, now);
+      subscription.nextBillingDate = newEnd;
 
-    this.appendHistory(
-      subscription,
-      'period_extended',
-      adminId,
-      `[ADMIN] Period extended by ${days} days. New end: ${newEnd.toISOString()}. Reason: ${reason}`
-    );
+      service.appendHistory(
+        subscription,
+        'period_extended',
+        adminId,
+        `[ADMIN] Period extended by ${days} days. New end: ${newEnd.toISOString()}. Reason: ${reason}`
+      );
 
-    await this.em.flush();
+      await service.em.flush();
+    });
 
     return createServiceResponse(200, `Period extended by ${days} days`, true, {
       subscription,
@@ -1918,22 +2005,7 @@ export class SubscriptionService extends BaseService {
       `[CRON] ${endedSubscriptions.length} subscription periods ended`
     );
     for (const sub of endedSubscriptions) {
-      await this.startScheduledPeriod(sub, now);
-      if (!isClosed(sub, now)) continue;
-
-      this.applyCanceledTransition(sub, now, SubscriptionClosingReason.EXPIRED);
-      this.appendHistory(
-        sub,
-        'canceled',
-        'system',
-        sub.cancelAtPeriodEnd
-          ? 'Canceled at period end (scheduled)'
-          : 'Closed at period end: an external plan never renews by itself'
-      );
-    }
-
-    if (endedSubscriptions.length > 0) {
-      await this.em.flush();
+      await this.closeEnded(sub, now);
     }
 
     const expiringTrials = await this.em.find(
@@ -1969,6 +2041,39 @@ export class SubscriptionService extends BaseService {
     }
 
     console.log('[CRON] processBillingCycle — done');
+  }
+
+  /**
+   * Cierra una suscripción cuyo periodo ha acabado, o la pasa al que tenía
+   * programado. La relee bloqueada: un administrador puede haberla renovado o
+   * cancelado mientras el CRON la tenía cargada.
+   */
+  private async closeEnded(
+    subscription: Subscription,
+    now: Date
+  ): Promise<void> {
+    await this.inTransaction(async service => {
+      await service.lockWithSiblings(subscription);
+      if (subscription.status === SubscriptionStatus.CANCELED) return;
+
+      await service.startScheduledPeriod(subscription, now);
+      if (isClosed(subscription, now)) {
+        service.applyCanceledTransition(
+          subscription,
+          now,
+          SubscriptionClosingReason.EXPIRED
+        );
+        service.appendHistory(
+          subscription,
+          'canceled',
+          'system',
+          subscription.cancelAtPeriodEnd
+            ? 'Canceled at period end (scheduled)'
+            : 'Closed at period end: an external plan never renews by itself'
+        );
+      }
+      await service.em.flush();
+    });
   }
 
   /**
@@ -2225,12 +2330,14 @@ export class SubscriptionService extends BaseService {
       );
     }
     await this.startScheduledPeriod(subscription, now);
+    const waiting = await this.findWaitingToPlan(subscription, newPlan, now);
 
     if (prorate) {
       await this.applyPlanChangeProration(subscription, oldPlan, newPlan, now);
     }
 
-    await this.periods.changePeriodPlan(subscription, newPlan, now);
+    const end = await this.periods.changePeriodPlan(subscription, newPlan, now);
+    await this.pushBackTo(waiting, end);
 
     this.appendHistory(
       subscription,
