@@ -81,15 +81,19 @@ type Mutation {
 
     # ── Subscription — usuario ────────────────────────────────────────
     """
-    Anade una suscripcion al Entitlement del miembro. SIEMPRE anade: una
-    suscripcion vigente a otro plan se queda como esta, asi que comprar un
+    Asigna un plan al miembro. Una suscripcion vigente a OTRO plan se queda
+    siempre como esta, asi que comprar un
     Session Pack ya no cuesta la membresia. Ya no se infiere un cambio de plan
     a partir de "otro plan, inicio hoy" — para cambiar de plan usar changePlan.
 
-    Se rechaza con USER_ALREADY_ACTIVE_IN_PLAN si el miembro ya sostiene una
-    vigente a ese mismo plan; encadenar dos periodos del mismo plan se pide con
-    una fecha de inicio posterior al fin de la vigente (Suscripcion Futura).
-    Ver ADR 0006.
+    En un External Plan decide startDate, comparada por dia con X, el fin del
+    ultimo periodo del miembro en ese mismo plan: en X renueva la misma
+    suscripcion (code 200), aunque X ya haya pasado; despues de X crea otra, con
+    hueco; antes de X se rechaza (USER_ALREADY_ACTIVE_IN_PLAN si esta vigente),
+    salvo que se confirme un Trim con confirmTrim: el periodo vigente acaba en
+    startDate, desde hoy, y ahi empieza el siguiente. Un Session Pack nunca se
+    renueva: en X, o al recortarlo, es otra suscripcion. Lo que ya hubiera
+    programado a ese plan se sustituye. Ver ADR 0006 y 0007.
     """
     createSubscription(subscription: CreateSubscriptionInput!): SubscriptionResponse!
     """
@@ -123,6 +127,14 @@ type Mutation {
     nextBillingDate. El miembro pierde los dias restantes. Requiere motivo. Ver ADR 0003.
     """
     radicalCancelSubscription(input: RadicalCancelSubscriptionInput!): SubscriptionResponse!
+    """
+    Anula el periodo programado (Subscription.scheduledPeriod) antes de que
+    empiece — solo admin, mismo permiso que radicalCancelSubscription. La
+    suscripcion acaba con su periodo en curso, que recupera su fin original si
+    se habia recortado. Rechazada si no hay periodo programado o ya ha empezado;
+    una suscripcion futura se anula con radicalCancelSubscription. Ver ADR 0007.
+    """
+    annulScheduledPeriod(subscriptionId: ID!): SubscriptionResponse!
     """
     Deshace una cancelacion diferida mientras la suscripcion sigue viva: vuelve a
     renovar. Solo admin. Rechazada si hay una suscripcion futura al mismo plan

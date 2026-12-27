@@ -17,6 +17,7 @@ import moment from 'moment-timezone';
 import { WebSocketServer } from 'ws';
 
 import { graphqlCorsOptions, webhookCorsOptions } from './config/cors.config';
+import { APP_TIME_ZONE } from './constants/timezone';
 import { registerBillingCrons } from './crons/billing.cron';
 import { registerPromotionCrons } from './crons/promotion.cron';
 import resolvers from './graphql/resolvers';
@@ -36,7 +37,7 @@ import { createStripeWebhookRouter } from './webhooks/stripe.webhook';
 // ─────────────────────────────────────────────
 
 dotenv.config();
-moment.tz.setDefault('Europe/Madrid');
+moment.tz.setDefault(APP_TIME_ZONE);
 
 // ─────────────────────────────────────────────
 // TIPOS

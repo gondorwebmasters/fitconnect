@@ -1,26 +1,5 @@
-import { CurrentUser } from '../../types/common.type';
 import { ForbiddenError } from '../../utils/errors.util';
-
-/**
- * Whether the user holds every required permission, either directly, through
- * the module's `manage` permission, or through the `*:*` wildcard.
- */
-export const hasPermissions = (
-  currentUser: CurrentUser | null | undefined,
-  requiredPermissions: string[]
-): boolean => {
-  const userPermissions = currentUser?.permissionNames || [];
-
-  // All permissions wildcard
-  if (userPermissions.includes('*:*')) return true;
-
-  return requiredPermissions.every(p => {
-    if (userPermissions.includes(p)) return true;
-
-    const [module] = p.split(':');
-    return userPermissions.includes(`${module}:manage`);
-  });
-};
+import { hasPermissions } from '../../utils/permissions';
 
 /**
  * Require authentication decorator

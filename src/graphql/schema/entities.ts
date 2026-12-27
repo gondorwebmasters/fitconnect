@@ -286,6 +286,8 @@ type Plan {
     metadata: JSON
     """Restricted Schedule: cuantos horarios exigen este plan. Informativo — archivar el plan nunca se bloquea por esto ni retira la restriccion (ADR 0005); sirve para avisar al administrador antes de que confirme."""
     requiredBySchedules: PlanScheduleRequirement!
+    """No pertenece a ninguna empresa: es el que da a un gimnasio sus permisos de administracion. A diferencia de un External Plan de un gimnasio, su suscripcion solo se cierra al acabar el periodo si tiene cancelAtPeriodEnd, asi que ahi deshacer la cancelacion si tiene efecto."""
+    isGlobal: Boolean!
 }
 
 """Horarios que exigen un plan. scheduleCount cuenta solo los horarios futuros no cancelados; scheduleProgrammedCount, las plantillas semanales que seguirian sembrando la restriccion."""
@@ -315,6 +317,8 @@ type Subscription {
     canceledAt: DateTime
     cancelAtPeriodEnd: Boolean
     endedAt: DateTime
+    """Por qué terminó. null mientras no esté canceled."""
+    closingReason: SubscriptionClosingReason
     quantity: Int
     nextBillingDate: DateTime
     failedPaymentAttempts: Int!
@@ -330,6 +334,37 @@ type Subscription {
     remainingCredits: Int
     metadata: JSON
     transactions: [Transaction]
+    """Subscription Periods, del más antiguo al más reciente. Incluye el que aún no ha empezado."""
+    periods: [SubscriptionPeriod!]!
+    """Cuántos periodos han empezado ya."""
+    periodCount: Int!
+    """
+    Periodo de una Renewal que aún no ha empezado; como máximo uno. El acceso
+    dura hasta su periodEnd: currentPeriodEnd sigue siendo el fin del periodo en
+    curso. null en una Suscripción Futura, cuyo periodo ya dicen sus fechas.
+    """
+    scheduledPeriod: SubscriptionPeriod
+}
+
+"""
+Un tramo de acceso concedido a una suscripción: el alta, una renovación o un
+inicio retroactivo. Ver ADR 0007.
+"""
+type SubscriptionPeriod {
+    id: ID!
+    periodStart: DateTime!
+    periodEnd: DateTime!
+    """
+    Fin que recupera si se anula o sustituye lo programado tras un Trim. En el
+    periodo en curso es la X contra la que se juzga otra fecha. null si no se ha
+    recortado.
+    """
+    originalEnd: DateTime
+    origin: SubscriptionPeriodOrigin!
+    """Reference Price en céntimos al concederlo. Solo en External Plans; es orientativo, no dinero cobrado."""
+    referencePrice: Float
+    """Factura que lo pagó. Solo en planes cobrados por la plataforma."""
+    invoiceId: ID
 }
 
 """
@@ -450,8 +485,14 @@ type ReportMetrics {
     newUsersByMonth: [MonthCount!]!
     churnedUsersByMonth: [MonthCount!]!
     usersByAgeRange: [AgeRangeCount!]!
+    """Euros cobrados por la plataforma, descontados los reembolsos. No incluye External Plans."""
     totalRevenue: Float!
+    """Lo mismo por mes del cobro."""
     revenueByMonth: [MonthAmount!]!
+    """Euros estimados de External Plans según su precio orientativo. Nunca es dinero cobrado."""
+    totalEstimatedRevenue: Float!
+    """Lo mismo por mes en que empieza cada Subscription Period; los programados no cuentan."""
+    estimatedRevenueByMonth: [MonthAmount!]!
     productsSold: Int!
     promotionsApplied: Int!
     promotionsAppliedByMonth: [MonthCount!]!

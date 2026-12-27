@@ -1,3 +1,26 @@
+import { CurrentUser } from '../types/common.type';
+
+/**
+ * Whether the user holds every required permission, either directly, through
+ * the module's `manage` permission, or through the `*:*` wildcard.
+ */
+export const hasPermissions = (
+  currentUser: Pick<CurrentUser, 'permissionNames'> | null | undefined,
+  requiredPermissions: string[]
+): boolean => {
+  const userPermissions = currentUser?.permissionNames || [];
+
+  // All permissions wildcard
+  if (userPermissions.includes('*:*')) return true;
+
+  return requiredPermissions.every(p => {
+    if (userPermissions.includes(p)) return true;
+
+    const [module] = p.split(':');
+    return userPermissions.includes(`${module}:manage`);
+  });
+};
+
 const createPermissions = (moduleName: string) => {
   const read = `${moduleName}:read`;
   const create = `${moduleName}:create`;

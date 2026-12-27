@@ -1,12 +1,16 @@
+import { daysUntil, Subscription } from '../../entities/Subscription';
+import { SubscriptionPeriod } from '../../entities/SubscriptionPeriod';
+import { SubscriptionPeriodService } from '../../services/subscription-period.service';
 import { SubscriptionService } from '../../services/subscription.service';
 import { ContextProps } from '../../types/resolvers';
 import { handleError, UnauthorizedError } from '../../utils/errors.util';
 import {
+  hasPermissions,
   plansPermissions,
   subcriptionsPermissions,
   usersPermissions,
 } from '../../utils/permissions';
-import { hasPermissions, withPermissions } from '../middlewares/permissions';
+import { withPermissions } from '../middlewares/permissions';
 
 // ═══════════════════════════════════════════
 // QUERIES
@@ -129,14 +133,19 @@ export const createSubscription = async (
   context: ContextProps
 ) => {
   try {
+    if (!context.currentUser) throw new UnauthorizedError();
+
     const service = new SubscriptionService(
       context.em,
       context.paymentProcessor
     );
-    return await service.createSubscription({
-      ...args.subscription,
-      companyId: context.currentUser.activeCompanyId,
-    });
+    return await service.createSubscription(
+      {
+        ...args.subscription,
+        companyId: context.currentUser.activeCompanyId,
+      },
+      context.currentUser
+    );
   } catch (error: any) {
     return handleError(error);
   }
@@ -148,11 +157,13 @@ export const changePlan = async (
   context: ContextProps
 ) => {
   try {
+    if (!context.currentUser) throw new UnauthorizedError();
+
     const service = new SubscriptionService(
       context.em,
       context.paymentProcessor
     );
-    return await service.changePlan(args.input);
+    return await service.changePlan(args.input, context.currentUser);
   } catch (error: any) {
     return handleError(error);
   }
@@ -208,13 +219,16 @@ export const pauseSubscription = async (
   context: ContextProps
 ) => {
   try {
+    if (!context.currentUser) throw new UnauthorizedError();
+
     const service = new SubscriptionService(
       context.em,
       context.paymentProcessor
     );
     return await service.pauseSubscription(
       args.subscriptionId,
-      context.currentUser?.activeCompanyId
+      context.currentUser.activeCompanyId,
+      context.currentUser
     );
   } catch (error: any) {
     return handleError(error);
@@ -227,13 +241,16 @@ export const resumeSubscription = async (
   context: ContextProps
 ) => {
   try {
+    if (!context.currentUser) throw new UnauthorizedError();
+
     const service = new SubscriptionService(
       context.em,
       context.paymentProcessor
     );
     return await service.resumeSubscription(
       args.subscriptionId,
-      context.currentUser?.activeCompanyId
+      context.currentUser.activeCompanyId,
+      context.currentUser
     );
   } catch (error: any) {
     return handleError(error);
@@ -295,6 +312,26 @@ export const radicalCancelSubscription = async (
     );
     return await service.radicalCancelSubscription(
       args.input,
+      context.currentUser.id,
+      context.currentUser?.activeCompanyId
+    );
+  } catch (error: any) {
+    return handleError(error);
+  }
+};
+
+export const annulScheduledPeriod = async (
+  _: any,
+  args: { subscriptionId: string },
+  context: ContextProps
+) => {
+  try {
+    const service = new SubscriptionService(
+      context.em,
+      context.paymentProcessor
+    );
+    return await service.annulScheduledPeriod(
+      args.subscriptionId,
       context.currentUser.id,
       context.currentUser?.activeCompanyId
     );
@@ -430,10 +467,70 @@ export const adjustSessionCredits = async (
 };
 
 // ═══════════════════════════════════════════
+// CAMPOS DERIVADOS
+// ═══════════════════════════════════════════
+
+const periods = (subscription: Subscription, _: any, context: ContextProps) =>
+  new SubscriptionPeriodService(context.em).listPeriods(subscription);
+
+const periodCount = (
+  subscription: Subscription,
+  _: any,
+  context: ContextProps
+) =>
+  new SubscriptionPeriodService(context.em).countStartedPeriods(subscription);
+
+const scheduledPeriod = (
+  subscription: Subscription,
+  _: any,
+  context: ContextProps
+) => new SubscriptionPeriodService(context.em).getScheduledPeriod(subscription);
+
+// Entre el cambio de periodo y el paso del cron, las fechas guardadas son aún
+// las del periodo anterior.
+const currentPeriodDates = (
+  subscription: Subscription,
+  context: ContextProps
+) =>
+  new SubscriptionPeriodService(context.em).getCurrentPeriodDates(subscription);
+
+const currentPeriodStart = async (
+  subscription: Subscription,
+  _: any,
+  context: ContextProps
+) => (await currentPeriodDates(subscription, context)).start;
+
+const currentPeriodEnd = async (
+  subscription: Subscription,
+  _: any,
+  context: ContextProps
+) => (await currentPeriodDates(subscription, context)).end;
+
+const daysUntilRenewal = async (
+  subscription: Subscription,
+  _: any,
+  context: ContextProps
+) => {
+  const { end } = await currentPeriodDates(subscription, context);
+  return daysUntil(end);
+};
+
+// ═══════════════════════════════════════════
 // EXPORT
 // ═══════════════════════════════════════════
 
 export const subscriptionResolvers = {
+  Subscription: {
+    periods,
+    periodCount,
+    scheduledPeriod,
+    currentPeriodStart,
+    currentPeriodEnd,
+    daysUntilRenewal,
+  },
+  SubscriptionPeriod: {
+    invoiceId: (period: SubscriptionPeriod) => period.invoice?.id ?? null,
+  },
   Query: {
     getSubscription: withPermissions(
       subcriptionsPermissions.READ,
@@ -468,6 +565,10 @@ export const subscriptionResolvers = {
     radicalCancelSubscription: withPermissions(
       plansPermissions.CREATE_UPDATE_DELETE,
       radicalCancelSubscription
+    ),
+    annulScheduledPeriod: withPermissions(
+      plansPermissions.CREATE_UPDATE_DELETE,
+      annulScheduledPeriod
     ),
     undoSubscriptionCancellation: withPermissions(
       plansPermissions.CREATE_UPDATE_DELETE,

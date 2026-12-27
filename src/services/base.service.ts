@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 
 import { EntityManager } from '@mikro-orm/core';
 
+import { addBusinessTime } from '../utils/business-time.util';
+
 import { PaymentProcessor } from './payment-processor.interface';
 
 export abstract class BaseService {
@@ -25,31 +27,22 @@ export abstract class BaseService {
       .slice(0, 64);
   }
 
-  /**
-   * Añade días a una fecha.
-   */
+  /** Añade días a una fecha, en la zona horaria de los gimnasios. */
   protected addDays(date: Date, days: number): Date {
-    const result = new Date(date);
-    result.setDate(result.getDate() + days);
-    return result;
+    return addBusinessTime(date, { days });
   }
 
   /**
-   * Añade meses a una fecha respetando el último día del mes.
+   * Añade meses a una fecha, en la zona horaria de los gimnasios. Un día que no
+   * existe en el mes de destino pasa al siguiente.
    */
   protected addMonths(date: Date, months: number): Date {
-    const result = new Date(date);
-    result.setMonth(result.getMonth() + months);
-    return result;
+    return addBusinessTime(date, { months });
   }
 
-  /**
-   * Añade años a una fecha.
-   */
+  /** Añade años a una fecha, en la zona horaria de los gimnasios. */
   protected addYears(date: Date, years: number): Date {
-    const result = new Date(date);
-    result.setFullYear(result.getFullYear() + years);
-    return result;
+    return addBusinessTime(date, { years });
   }
 
   /**

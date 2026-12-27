@@ -146,14 +146,21 @@ describe('SubscriptionService — buying a Plan adds a Subscription', () => {
         if (entity === Subscription) return subscriptionById;
         return null;
       }),
-      // Las dos consultas plurales que existen: el Entitlement vigente
-      // (lleva rango de periodo) y las activas/futuras de la empresa.
-      find: jest.fn(async (_entity: any, where: any) =>
-        where.currentPeriodStart ? companySubs.filter(liveNow) : companySubs
-      ),
+      // Las consultas plurales que existen: el Entitlement vigente (lleva rango
+      // de periodo), las activas/futuras de la empresa y las otras a un plan
+      // (excluyen a una).
+      find: jest.fn(async (_entity: any, where: any) => {
+        if (where.currentPeriodStart) return companySubs.filter(liveNow);
+        return companySubs.filter(
+          sub =>
+            !where.id?.$ne ||
+            (sub.id !== where.id.$ne && sub.plan.id === where.plan.id)
+        );
+      }),
       create: jest.fn((_entity: any, data: any) => ({ ...data })),
       persist: jest.fn(),
       flush: jest.fn(async () => {}),
+      transactional: jest.fn(async (work: any) => work(mockEm)),
       refresh: jest.fn(async () => {}),
     };
 

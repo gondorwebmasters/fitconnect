@@ -78,6 +78,23 @@ enum SubscriptionStatus {
     paused
 }
 
+"""Cómo se originó un Subscription Period."""
+enum SubscriptionPeriodOrigin {
+    signup
+    renewal
+    backdated
+}
+
+"""
+Por que termino una suscripcion. Solo expired se puede renovar.
+annulled es una suscripcion futura anulada: nunca dio acceso.
+"""
+enum SubscriptionClosingReason {
+    expired
+    radical_cancellation
+    annulled
+}
+
 enum InvoiceStatus {
     draft
     open

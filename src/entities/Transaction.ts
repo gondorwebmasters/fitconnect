@@ -23,6 +23,13 @@ export enum TransactionStatus {
   PARTIALLY_REFUNDED = 'partially_refunded',
 }
 
+/** Estados de un cobro que llegó a hacerse, se devolviera después o no. */
+export const CHARGED_STATUSES = [
+  TransactionStatus.SUCCEEDED,
+  TransactionStatus.PARTIALLY_REFUNDED,
+  TransactionStatus.REFUNDED,
+];
+
 @Entity()
 export class Transaction extends BaseEntity {
   /**

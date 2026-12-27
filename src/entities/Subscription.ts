@@ -15,6 +15,7 @@ import { Customer } from './Customer';
 import { Invoice } from './Invoice';
 import { PaymentMethod } from './PaymentMethod';
 import { Plan } from './Plan';
+import { SubscriptionPeriod } from './SubscriptionPeriod';
 import { Transaction } from './Transaction';
 import { User } from './User';
 
@@ -27,6 +28,21 @@ export enum SubscriptionStatus {
   CANCELED = 'canceled',
   UNPAID = 'unpaid',
   PAUSED = 'paused',
+}
+
+/**
+ * Por qué terminó una suscripción. Solo la tienen las `CANCELED`; al reabrirla
+ * se borra. Ver ADR 0007.
+ *
+ * - EXPIRED:              acabó su periodo y nadie la renovó (**Lapsed**). Es la
+ *                         única que se puede renovar.
+ * - RADICAL_CANCELLATION: un administrador la cortó antes de tiempo.
+ * - ANNULLED:             una **Suscripción Futura** anulada: nunca dio acceso.
+ */
+export enum SubscriptionClosingReason {
+  EXPIRED = 'expired',
+  RADICAL_CANCELLATION = 'radical_cancellation',
+  ANNULLED = 'annulled',
 }
 
 /**
@@ -44,6 +60,13 @@ export enum SubscriptionAccessState {
   SCHEDULED = 'SCHEDULED',
   EXPIRED = 'EXPIRED',
   NONE = 'NONE',
+}
+
+/** Días que faltan hasta `end`, redondeados hacia arriba. */
+export function daysUntil(end: Date | undefined): number | null {
+  if (!end) return null;
+  const diff = end.getTime() - Date.now();
+  return Math.ceil(diff / (1000 * 60 * 60 * 24));
 }
 
 @Entity()
@@ -98,6 +121,10 @@ export class Subscription extends BaseEntity {
   @Property({ type: 'datetime', nullable: true })
   endedAt?: Date;
 
+  /** Por qué terminó; sin valor mientras no esté `CANCELED`. */
+  @Enum({ items: () => SubscriptionClosingReason, nullable: true })
+  closingReason?: SubscriptionClosingReason;
+
   @Property({ type: 'bigint', nullable: true })
   quantity?: number;
 
@@ -139,6 +166,12 @@ export class Subscription extends BaseEntity {
   @OneToMany(() => Invoice, invoice => invoice.subscription)
   invoices = new Collection<Invoice>(this);
 
+  /** Sus **Subscription Periods**. Los escribe `SubscriptionPeriodService`. */
+  @OneToMany(() => SubscriptionPeriod, period => period.subscription, {
+    orderBy: { periodStart: 'asc' },
+  })
+  periods = new Collection<SubscriptionPeriod>(this);
+
   get isActive(): boolean {
     return [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING].includes(
       this.status
@@ -166,9 +199,6 @@ export class Subscription extends BaseEntity {
   }
 
   get daysUntilRenewal(): number | null {
-    if (!this.currentPeriodEnd) return null;
-    const now = new Date();
-    const diff = this.currentPeriodEnd.getTime() - now.getTime();
-    return Math.ceil(diff / (1000 * 60 * 60 * 24));
+    return daysUntil(this.currentPeriodEnd);
   }
 }

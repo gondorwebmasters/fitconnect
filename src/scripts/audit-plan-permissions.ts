@@ -1,8 +1,9 @@
 import { MikroORM } from '@mikro-orm/core';
 
 import { Plan } from '../entities/Plan';
-import { Subscription, SubscriptionStatus } from '../entities/Subscription';
+import { Subscription } from '../entities/Subscription';
 import config from '../mikro-orm.config';
+import { liveSubscriptionFilter } from '../services/entitlement.service';
 import { createRetryingEntityManager } from '../utils/orm-retry';
 import {
   auditPlanPermissions,
@@ -41,19 +42,11 @@ async function run() {
     // Un plan archivado que alguien todavía sostiene sigue concediendo
     // permisos, así que la liveness sale de las suscripciones, no del estado
     // del plan. Ver `isAuditable` en el util.
-    const now = new Date();
     const liveByPlan = new Map<string, number>();
-    const liveSubs = await em.find(
-      Subscription,
-      {
-        status: {
-          $in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING],
-        },
-        currentPeriodStart: { $lte: now },
-        currentPeriodEnd: { $gte: now },
-      },
-      { filters: false, fields: ['plan'] }
-    );
+    const liveSubs = await em.find(Subscription, liveSubscriptionFilter(), {
+      filters: false,
+      fields: ['plan'],
+    });
     for (const sub of liveSubs) {
       const planId = sub.plan?.id;
       if (planId) liveByPlan.set(planId, (liveByPlan.get(planId) ?? 0) + 1);

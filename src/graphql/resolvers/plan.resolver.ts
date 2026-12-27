@@ -3,6 +3,7 @@ import { PlanService } from '../../services/plan.service';
 import { ContextProps } from '../../types/resolvers';
 import { handleError } from '../../utils/errors.util';
 import { plansPermissions } from '../../utils/permissions';
+import { isGlobalPlan } from '../../utils/plan.util';
 import { withPermissions } from '../middlewares/permissions';
 
 // ===== FIELD RESOLVERS =====
@@ -102,6 +103,7 @@ export const archivePlan = async (_: any, args: any, context: ContextProps) => {
 export const planResolvers = {
   Plan: {
     requiredBySchedules,
+    isGlobal: (plan: Plan) => isGlobalPlan(plan),
   },
   Query: {
     getPlan: withPermissions(plansPermissions.READ, getPlan),

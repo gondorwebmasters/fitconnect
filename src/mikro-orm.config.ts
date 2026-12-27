@@ -25,6 +25,7 @@ import { ScheduleOptions } from './entities/ScheduleOptions';
 import { ScheduleProgrammed } from './entities/ScheduleProgrammed';
 import { ScheduleRegistration } from './entities/ScheduleRegistration';
 import { Subscription } from './entities/Subscription';
+import { SubscriptionPeriod } from './entities/SubscriptionPeriod';
 import { TrainingTask } from './entities/TraningITask';
 import { Transaction } from './entities/Transaction';
 import { User } from './entities/User';
@@ -59,6 +60,7 @@ export default {
     ScheduleRegistration,
     Customer,
     Subscription,
+    SubscriptionPeriod,
     TrainingTask,
     Transaction,
     User,

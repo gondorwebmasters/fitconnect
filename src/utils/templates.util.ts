@@ -394,7 +394,28 @@ export const companyVerificationEmailHtml = (
   `;
 };
 
-export const sendSubscriptionExpiryWarning = (expiryDate: string) => `
+/** Texto escrito por usuarios, para meterlo en el HTML de un email. */
+const escapeHtml = (text: string) =>
+  text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+
+interface SubscriptionExpiryData {
+  memberName?: string;
+  planName: string;
+  gymName?: string;
+  /** Último día de acceso, ya formateado. */
+  lastDay: string;
+}
+
+export const sendSubscriptionExpiryWarning = ({
+  memberName,
+  planName,
+  gymName,
+  lastDay,
+}: SubscriptionExpiryData) => `
 <!DOCTYPE html>
 <html lang="es">
 <head>
@@ -513,41 +534,22 @@ export const sendSubscriptionExpiryWarning = (expiryDate: string) => `
 <body>
     <div class="container">
         <div class="header">
-            <h1>¡Tu suscripción está por expirar!</h1>
+            <h1>Tu suscripción está a punto de terminar</h1>
         </div>
         
         <div class="content">
-            <p>Hola <strong>[Nombre del Usuario]</strong>,</p>
+            <p>Hola${memberName ? ` <strong>${escapeHtml(memberName)}</strong>` : ''},</p>
             
-            <p>Esperamos que estés disfrutando de todos los beneficios de tu cuenta <strong>[Nombre del Plan]</strong>. Te escribimos para recordarte que tu suscripción actual finalizará pronto.</p>
+            <p>Tu suscripción a <strong>${escapeHtml(planName)}</strong>${gymName ? ` en <strong>${escapeHtml(gymName)}</strong>` : ''} termina pronto.</p>
             
             <div class="highlight">
-                <p>Fecha de vencimiento: <strong>${expiryDate}</strong></p>
+                <p>Tu último día de acceso: <strong>${lastDay}</strong></p>
             </div>
             
-            <p>Para asegurarte de no perder el acceso a tus funciones favoritas y mantener tu progreso, te recomendamos renovar tu suscripción antes de esta fecha.</p>
-            
-            <p>Al renovar, seguirás disfrutando de:</p>
-            <ul class="benefits-list">
-                <li>Acceso ininterrumpido a todas las funciones premium.</li>
-                <li>Soporte prioritario 24/7.</li>
-                <li>Actualizaciones y nuevas características exclusivas.</li>
-            </ul>
-            
-            <div class="cta-container">
-                <a href="[Enlace de Renovación]" class="cta-button">Renovar mi Suscripción Ahora</a>
-            </div>
-            
-            <p>Si tienes alguna pregunta o necesitas ayuda con el proceso de renovación, no dudes en responder a este correo o visitar nuestro centro de ayuda.</p>
-            
-            <p>¡Gracias por ser parte de nuestra comunidad!</p>
-            
-            <p>Atentamente,<br>El equipo de <strong>[Nombre de tu Empresa]</strong></p>
+            <p>Si quieres seguir entrenando, contacta con tu gimnasio para renovarla.</p>
         </div>
         
         <div class="footer">
-            <p>Has recibido este correo porque estás suscrito a los servicios de [Nombre de tu Empresa].</p>
-            <p><a href="[Enlace a Preferencias]">Administrar preferencias de correo</a> | <a href="[Enlace a Política de Privacidad]">Política de Privacidad</a></p>
             <p>&copy; ${moment().year()} FitConnect. Todos los derechos reservados.</p>
         </div>
     </div>

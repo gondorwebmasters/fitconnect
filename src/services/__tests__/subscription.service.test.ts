@@ -26,39 +26,6 @@ describe('SubscriptionService.createSubscription — backdated free subscription
   let existingSubs: any[];
   let currentPlan: any;
 
-  /**
-   * Evalúa el where de un findOne(Subscription) contra existingSubs aplicando
-   * los mismos predicados que la query real (plan, status $in, y la
-   * intersección de intervalos currentPeriodStart <= newEnd &&
-   * currentPeriodEnd >= newStart). Así los tests ejercitan de verdad la
-   * exclusión de CANCELED, el alcance **por plan** y el cálculo de
-   * solapamiento, en lugar de devolver un stub fijo.
-   */
-  function matchSubscription(where: any): any {
-    return (
-      existingSubs.find(s => {
-        if (where.company && s.company !== where.company) return false;
-        if (where.plan && s.plan?.id !== where.plan.id) return false;
-        if (where.status?.$in && !where.status.$in.includes(s.status)) {
-          return false;
-        }
-        if (
-          where.currentPeriodStart?.$lte !== undefined &&
-          !(s.currentPeriodStart <= where.currentPeriodStart.$lte)
-        ) {
-          return false;
-        }
-        if (
-          where.currentPeriodEnd?.$gte !== undefined &&
-          !(s.currentPeriodEnd >= where.currentPeriodEnd.$gte)
-        ) {
-          return false;
-        }
-        return true;
-      }) ?? null
-    );
-  }
-
   const FREE_PLAN: any = {
     id: 'plan-free',
     amount: 0,
@@ -98,16 +65,18 @@ describe('SubscriptionService.createSubscription — backdated free subscription
     existingSubs = [];
 
     mockEm = {
-      findOne: jest.fn((entity: any, where: any) => {
+      findOne: jest.fn((entity: any) => {
         if (entity === User) return user;
         if (entity === Plan) return currentPlan;
-        if (entity === Subscription) return matchSubscription(where);
         return null;
       }),
-      find: jest.fn(async () => []),
+      find: jest.fn(async (entity: any) =>
+        entity === Subscription ? existingSubs : []
+      ),
       create: jest.fn((_entity: any, data: any) => ({ ...data })),
       persist: jest.fn(),
       flush: jest.fn(async () => {}),
+      transactional: jest.fn(async (work: any) => work(mockEm)),
       refresh: jest.fn(async () => {}),
     };
 

@@ -69,6 +69,7 @@ describe('Subscription cancellation by an administrator', () => {
       ),
       find: jest.fn(async () => []),
       flush: jest.fn(async () => {}),
+      transactional: jest.fn(async (work: any) => work(mockEm)),
     };
   });
 

@@ -1,12 +1,8 @@
 import moment from 'moment';
 
 import { Subscription, SubscriptionStatus } from '../../entities/Subscription';
-import {
-  BadRequestError,
-  ForbiddenError,
-  BAD_REQUEST_ERRORS,
-} from '../../utils/errors.util';
 import { subscriptionResolvers } from '../../graphql/resolvers/subscription.resolver';
+import { ForbiddenError, BAD_REQUEST_ERRORS } from '../../utils/errors.util';
 import { SubscriptionService } from '../subscription.service';
 
 /**
@@ -54,6 +50,7 @@ describe('SubscriptionService — cancellation seams', () => {
       }),
       find: jest.fn(async () => []),
       flush: jest.fn(async () => {}),
+      transactional: jest.fn(async (work: any) => work(mockEm)),
       refresh: jest.fn(async () => {}),
       persist: jest.fn(),
       create: jest.fn((_e: any, data: any) => ({ ...data })),
@@ -250,8 +247,8 @@ describe('SubscriptionService — cancellation seams', () => {
       });
 
       mockEm.find = jest.fn(async (_entity: any, where: any) => {
-        // Solo la query de cancelaciones diferidas debe devolver el due sub.
-        if (where?.cancelAtPeriodEnd === true) return [dueSub];
+        // Solo la query de suscripciones terminadas debe devolver el due sub.
+        if (where?.currentPeriodEnd) return [dueSub];
         return [];
       });
 

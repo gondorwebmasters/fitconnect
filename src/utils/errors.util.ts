@@ -76,6 +76,14 @@ export const BAD_REQUEST_ERRORS = {
     'A session pack (plan with sessionCount) cannot have a trial period',
   CANNOT_REACTIVATE_SESSION_PACK:
     'A session pack is single-use and cannot be reactivated. Create a new subscription instead.',
+  CANNOT_REACTIVATE_EXTERNAL_PLAN:
+    'A closed subscription to an external plan cannot be reactivated. An administrator must assign the plan again.',
+  EXTERNAL_PLAN_CANNOT_FORCE_RENEWAL:
+    'A subscription to an external plan cannot be force-renewed: the platform does not charge for it',
+  TRIM_LEAVES_NO_PERIOD:
+    'Cannot start the next period that early: it would leave the current one without a single day',
+  NO_SCHEDULED_PERIOD:
+    'There is no scheduled period to annul: it has already started, or none was scheduled',
   CANNOT_CHANGE_PLAN_WITH_SESSION_PACK:
     'Plan changes into or out of a session pack are not allowed. Cancel and schedule a new subscription instead.',
   CREDIT_DELTA_INVALID: 'delta must be a non-zero integer',
@@ -92,6 +100,8 @@ export const CONFLICT_ERRORS = {
     'User already has an active subscription to this plan',
   BACKDATED_OVERLAPS_EXISTING_ENTITLEMENT:
     'Cannot backdate this subscription: it overlaps an existing active entitlement for this user and company',
+  START_BEFORE_LAST_PERIOD_END:
+    'Cannot start before the end of the last period of this plan: those days have already been used',
   FUTURE_SUBSCRIPTION_BLOCKS_UNDO:
     'Cannot undo the cancellation: a future subscription to the same plan is scheduled. Annul it first.',
 } as const;
