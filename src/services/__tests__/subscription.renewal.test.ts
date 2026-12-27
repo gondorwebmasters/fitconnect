@@ -312,6 +312,29 @@ describe('SubscriptionService — renewing at the end of the last period', () =>
     });
   });
 
+  describe('a closed subscription whose X is still to come', () => {
+    const holdClosedEarly = () => holdLapsed({ currentPeriodEnd: X });
+
+    it('is reopened when renewed: a success always means access', async () => {
+      const held = holdClosedEarly();
+
+      const response = await assign(X);
+
+      expect(response).toMatchObject({ code: 200, subscription: held });
+      expect(held).toMatchObject({
+        status: SubscriptionStatus.ACTIVE,
+        currentPeriodEnd: X,
+        nextBillingDate: X,
+      });
+      expect(held.closingReason).toBeUndefined();
+      expect(held.endedAt).toBeUndefined();
+      expect(periodsOf(held)[1]).toEqual([X, X_PLUS_MONTH]);
+      expect(await hasAccess()).toBe(true);
+      at(X);
+      expect(await hasAccess()).toBe(true);
+    });
+  });
+
   describe('any other start', () => {
     it.each([
       ['in the future', new Date(2026, 2, 25)],
@@ -984,6 +1007,36 @@ describe('SubscriptionService — renewing at the end of the last period', () =>
       ]);
     });
 
+    it.each([
+      ['closed', () => holdLapsed()],
+      ['closed early', () => holdLapsed({ currentPeriodEnd: X })],
+      [
+        'over, but not closed by the cron yet',
+        () => hold({ currentPeriodEnd: PAST_X }),
+      ],
+    ])('extending is refused when it is %s', async (_name, holdIt) => {
+      const held = holdIt();
+      const before = periodsOf(held);
+
+      await expect(
+        service.extendPeriod(held.id, 30, 'admin-1', 'gift')
+      ).rejects.toThrow(BAD_REQUEST_ERRORS.SUBSCRIPTION_ALREADY_CLOSED);
+
+      expect(periodsOf(held)).toEqual(before);
+    });
+
+    it('extending still works on a charged plan whose payment is pending', async () => {
+      const held = hold({
+        plan: { ...plan, id: 'plan-paid', amount: 5000 },
+        status: SubscriptionStatus.PAST_DUE,
+        currentPeriodEnd: PAST_X,
+      });
+
+      await service.extendPeriod(held.id, 10, 'admin-1', 'grace');
+
+      expect(held.currentPeriodEnd).toEqual(new Date(2026, 2, 15));
+    });
+
     it('extending before the cron moves it on extends the period in progress', async () => {
       const held = hold();
       await assign(X);
@@ -1567,9 +1620,12 @@ describe('SubscriptionService — renewing at the end of the last period', () =>
         expect(next.currentPeriodStart).toEqual(pack.currentPeriodEnd);
       });
 
-      it.each(['extend', 'resume'])(
+      it.each([
+        ['extend', BAD_REQUEST_ERRORS.SUBSCRIPTION_ALREADY_CLOSED],
+        ['resume', CONFLICT_ERRORS.USER_ALREADY_ACTIVE_IN_PLAN],
+      ])(
         'a pack already relieved cannot come back: %s',
-        async action => {
+        async (action, error) => {
           plan.sessionCount = 10;
           const pack = hold();
           await assignTrimming(D);
@@ -1580,7 +1636,7 @@ describe('SubscriptionService — renewing at the end of the last period', () =>
             action === 'resume'
               ? service.resumeSubscription(pack.id)
               : extend(pack)
-          ).rejects.toThrow(CONFLICT_ERRORS.USER_ALREADY_ACTIVE_IN_PLAN);
+          ).rejects.toThrow(error);
           expect(periodsOf(pack)).toEqual([[START, D]]);
         }
       );

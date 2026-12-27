@@ -432,7 +432,7 @@ export class SubscriptionService extends BaseService {
     if (future) await this.annulReplacedSubscription(future, now);
     const redates = await this.redatePeriod(subscription, now, trimEnd);
 
-    if (subscription.currentPeriodEnd! <= now) this.reopen(subscription);
+    if (isClosed(subscription, now)) this.reopen(subscription);
     const { periodStart, periodEnd } = this.periods.renew(subscription, now);
 
     subscription.metadata = {
@@ -532,12 +532,13 @@ export class SubscriptionService extends BaseService {
     await this.em.flush();
   }
 
-  /** Vuelve a dar acceso con una suscripción cuyo periodo había acabado. */
+  /** Vuelve a dar acceso con una suscripción que ya había terminado. */
   private reopen(subscription: Subscription): void {
     subscription.status = SubscriptionStatus.ACTIVE;
     subscription.closingReason = undefined;
     subscription.canceledAt = undefined;
     subscription.endedAt = undefined;
+    subscription.nextBillingDate = subscription.currentPeriodEnd;
     subscription.failedPaymentAttempts = 0;
     subscription.cancelAtPeriodEnd = true;
   }
@@ -1510,6 +1511,10 @@ export class SubscriptionService extends BaseService {
 
   /**
    * Extiende el período actual de una suscripción añadiendo días gratuitos.
+   *
+   * @throws BadRequestError si ya está cerrada: los días no darían acceso. Un
+   *   plan que la plataforma cobra solo lo está al cancelarse; con el periodo
+   *   vencido y el pago pendiente aún se le puede dar margen.
    */
   public async extendPeriod(
     subscriptionId: string,
@@ -1536,6 +1541,12 @@ export class SubscriptionService extends BaseService {
 
     const now = new Date();
     await this.startScheduledPeriod(subscription, now);
+    if (
+      subscription.status === SubscriptionStatus.CANCELED ||
+      (isExternalPlan(subscription.plan) && isClosed(subscription, now))
+    ) {
+      throw new BadRequestError(BAD_REQUEST_ERRORS.SUBSCRIPTION_ALREADY_CLOSED);
+    }
     const newEnd = this.addDays(subscription.currentPeriodEnd ?? now, days);
     if (isOpen(subscription)) {
       await this.makeRoomUntil(subscription, newEnd, now);
