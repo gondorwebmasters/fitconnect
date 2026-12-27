@@ -249,9 +249,10 @@ export class SubscriptionService extends BaseService {
    *
    * Un plan que la plataforma cobra empieza siempre hoy.
    *
-   * Renovar, recortar o sustituir lo programado en un External Plan concede
-   * acceso sin cobro o quita días: exige gestionar los planes de la empresa del
-   * plan. Un alta corriente no pide permiso.
+   * Un External Plan da acceso sin cobro: asignarlo de cualquier forma, alta
+   * incluida, exige gestionar los planes de la empresa del plan. El alta en un
+   * plan global, sin empresa, no pide permiso; renovarlo, recortarlo o
+   * sustituir lo programado, sí.
    *
    * @param input - Petición: miembro, plan, empresa y, opcionalmente, fecha de
    *   inicio, método de pago y días de prueba.
@@ -339,7 +340,8 @@ export class SubscriptionService extends BaseService {
     }
     if (
       isExternalPlan(plan) &&
-      (outcome.kind === 'renewal' ||
+      (plan.company ||
+        outcome.kind === 'renewal' ||
         future ||
         (last && (await this.periods.hasScheduledPeriod(last, now))))
     ) {
@@ -770,9 +772,13 @@ export class SubscriptionService extends BaseService {
    * @remarks Una **Suscripción Futura** al plan nuevo se retrasa hasta que esta
    * acabe, para no coincidir nunca las dos.
    */
-  public async changePlan(input: ChangePlanInput): Promise<ServiceResponse> {
+  public async changePlan(
+    input: ChangePlanInput,
+    requester?: AssignmentRequester
+  ): Promise<ServiceResponse> {
     const { subscription, newPlan } =
       await this.resolveChangePlanTargets(input);
+    await this.assertMayGrantAccess(newPlan, requester);
 
     // Con prorrateo hacia un plan cobrado puede haber un cobro, que un rollback
     // no devolvería: va sin transacción, y por tanto sin bloqueo.
@@ -1172,7 +1178,8 @@ export class SubscriptionService extends BaseService {
    */
   public async pauseSubscription(
     subscriptionId: string,
-    requesterCompanyId?: string
+    requesterCompanyId?: string,
+    requester?: AssignmentRequester
   ): Promise<ServiceResponse> {
     const subscription = await this.em.findOne(
       Subscription,
@@ -1182,6 +1189,7 @@ export class SubscriptionService extends BaseService {
 
     if (!subscription) throw new NotFoundError('Subscription');
     this.assertBelongsToCompany(subscription, requesterCompanyId);
+    await this.assertMayGrantAccess(subscription.plan, requester);
     await this.inTransaction(async service => {
       await service.lockWithSiblings(subscription);
       if (!subscription.isActive) {
@@ -1222,7 +1230,8 @@ export class SubscriptionService extends BaseService {
    */
   public async resumeSubscription(
     subscriptionId: string,
-    requesterCompanyId?: string
+    requesterCompanyId?: string,
+    requester?: AssignmentRequester
   ): Promise<ServiceResponse> {
     const subscription = await this.em.findOne(
       Subscription,
@@ -1232,6 +1241,7 @@ export class SubscriptionService extends BaseService {
 
     if (!subscription) throw new NotFoundError('Subscription');
     this.assertBelongsToCompany(subscription, requesterCompanyId);
+    await this.assertMayGrantAccess(subscription.plan, requester);
     const now = new Date();
     await this.inTransaction(async service => {
       await service.lockWithSiblings(subscription);
@@ -3079,6 +3089,20 @@ export class SubscriptionService extends BaseService {
     ) {
       throw new ForbiddenError();
     }
+  }
+
+  /**
+   * Un **External Plan** de una empresa da acceso sin cobro, así que solo lo
+   * concede quien gestiona sus planes. En un plan cobrado decide el cobro.
+   */
+  private async assertMayGrantAccess(
+    plan: Plan,
+    requester?: AssignmentRequester
+  ): Promise<void> {
+    const companyId = this.extractCompanyId(plan.company);
+    if (!isExternalPlan(plan) || !companyId) return;
+
+    await this.assertManagesPlan(plan, companyId, requester);
   }
 
   /**

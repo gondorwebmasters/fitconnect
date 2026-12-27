@@ -1119,7 +1119,7 @@ describe('SubscriptionService — renewing at the end of the last period', () =>
     });
   });
 
-  describe('who may renew, replace what is scheduled or trim', () => {
+  describe('who may grant access to an External Plan', () => {
     const LATER = new Date(2026, 2, 28);
     const MEMBER = {
       id: 'user-1',
@@ -1218,10 +1218,60 @@ describe('SubscriptionService — renewing at the end of the last period', () =>
         },
         { startDate: X },
       ],
-    ])('%s needs none, as before', async (_name, given, input) => {
+    ])('%s takes it too', async (_name, given, input) => {
       given();
 
-      expect(await assignAs(MEMBER, input)).toMatchObject({ code: 201 });
+      const before = subscriptions.length;
+
+      await expect(assignAs(MEMBER, input)).rejects.toBeInstanceOf(
+        ForbiddenError
+      );
+      expect(subscriptions).toHaveLength(before);
+
+      expect(await assignAs(ADMIN, input)).toMatchObject({ code: 201 });
+    });
+
+    it('signing up to a global plan takes none', async () => {
+      plan.company = undefined;
+
+      expect(await assignAs(MEMBER)).toMatchObject({ code: 201 });
+    });
+
+    it.each([
+      ['pausing', 'pauseSubscription', SubscriptionStatus.ACTIVE],
+      ['resuming', 'resumeSubscription', SubscriptionStatus.PAUSED],
+    ])('%s takes it', async (_name, mutation, status) => {
+      const held = hold({ status });
+      const end = held.currentPeriodEnd;
+      const as = (requester: any) =>
+        (subscriptionResolvers.Mutation as any)[mutation](
+          {},
+          { subscriptionId: held.id },
+          { em, paymentProcessor: {}, currentUser: requester }
+        );
+
+      await expect(as(null)).rejects.toBeInstanceOf(UnauthorizedError);
+      await expect(as(MEMBER)).rejects.toBeInstanceOf(ForbiddenError);
+      expect(held.status).toBe(status);
+      expect(held.currentPeriodEnd).toEqual(end);
+
+      expect(await as(ADMIN)).toMatchObject({ success: true });
+    });
+
+    it('changing onto one takes it', async () => {
+      const held = hold({ plan: { ...plan, id: 'plan-old', amount: 5000 } });
+      const as = (requester: any) =>
+        (subscriptionResolvers.Mutation as any).changePlan(
+          {},
+          { input: { subscriptionId: held.id, newPlanId: plan.id } },
+          { em, paymentProcessor: {}, currentUser: requester }
+        );
+
+      await expect(as(null)).rejects.toBeInstanceOf(UnauthorizedError);
+      await expect(as(MEMBER)).rejects.toBeInstanceOf(ForbiddenError);
+      expect(held.plan.id).toBe('plan-old');
+
+      expect(await as(ADMIN)).toMatchObject({ success: true });
     });
 
     it('a date that is not valid is the usual conflict for anyone', async () => {

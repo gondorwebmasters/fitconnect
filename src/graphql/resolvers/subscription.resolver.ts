@@ -157,11 +157,13 @@ export const changePlan = async (
   context: ContextProps
 ) => {
   try {
+    if (!context.currentUser) throw new UnauthorizedError();
+
     const service = new SubscriptionService(
       context.em,
       context.paymentProcessor
     );
-    return await service.changePlan(args.input);
+    return await service.changePlan(args.input, context.currentUser);
   } catch (error: any) {
     return handleError(error);
   }
@@ -217,13 +219,16 @@ export const pauseSubscription = async (
   context: ContextProps
 ) => {
   try {
+    if (!context.currentUser) throw new UnauthorizedError();
+
     const service = new SubscriptionService(
       context.em,
       context.paymentProcessor
     );
     return await service.pauseSubscription(
       args.subscriptionId,
-      context.currentUser?.activeCompanyId
+      context.currentUser.activeCompanyId,
+      context.currentUser
     );
   } catch (error: any) {
     return handleError(error);
@@ -236,13 +241,16 @@ export const resumeSubscription = async (
   context: ContextProps
 ) => {
   try {
+    if (!context.currentUser) throw new UnauthorizedError();
+
     const service = new SubscriptionService(
       context.em,
       context.paymentProcessor
     );
     return await service.resumeSubscription(
       args.subscriptionId,
-      context.currentUser?.activeCompanyId
+      context.currentUser.activeCompanyId,
+      context.currentUser
     );
   } catch (error: any) {
     return handleError(error);

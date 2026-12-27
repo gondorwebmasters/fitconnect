@@ -59,7 +59,7 @@ Assigning an **External Plan** the member already has, or had, starting exactly 
 
 Never renewed: a **Session Pack** (at X it is another subscription) and one ended by **Radical Cancellation** (coming back is always another subscription). The resulting period must end after today. At most one thing is scheduled ahead per plan, a period or a **Future Subscription**. Assigning another date **replaces** it, in either direction: the date is judged as if nothing were scheduled (X is the original end when the current period was **trimmed**), and a refused request leaves everything as it was. Until it starts, an administrator can annul a scheduled period with `annulScheduledPeriod` (a Future Subscription, with `radicalCancelSubscription`); both ways a trimmed period recovers its original end, also when it is a **Session Pack** trimmed by another subscription. An annulled period is deleted, so it never counts in `periodCount`.
 
-Renewing, trimming and replacing what is scheduled need `plans:manage` **in the company of the plan**, whichever company the caller has active. A plain signup, with nothing to renew or replace, does not.
+An External Plan grants access uncharged, so only who manages plans grants it: signing up, renewing, trimming, replacing what is scheduled, pausing, resuming and changing onto one need `plans:manage` **in the company of the plan**, whichever company the caller has active. Signing up to a **global** plan (one with no company) does not.
 
 Extending the current period or changing plan moves the scheduled one so that it stays contiguous; changing to a platform-charged plan, or a **Radical Cancellation**, discards it. Rationale: [ADR 0007](./docs/adr/0007-renewal-on-the-same-subscription.md).
 
