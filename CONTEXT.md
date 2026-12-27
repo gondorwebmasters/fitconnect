@@ -107,4 +107,12 @@ A `CANCELED` subscription never holds a still-live paid period: `CANCELED ⇒ cu
 - **Deferred (default):** the billing CRON (`processBillingCycle`) fires when `currentPeriodEnd <= now`. Standard cancellation (`cancelSubscription`) is *always* deferred — it only sets `cancelAtPeriodEnd = true` and leaves `status`/`currentPeriodEnd` intact, so the member keeps access for the period they paid for. The `cancelAtPeriodEnd` input field is retained-but-ignored.
 - **Radical (admin-only):** `radicalCancelSubscription` terminates immediately and *truncates* the period (`canceledAt = endedAt = currentPeriodEnd = now`, `nextBillingDate` cleared), forfeiting the member's remaining days. Gated by `plansPermissions.CREATE_UPDATE_DELETE`; requires a mandatory reason.
 
+**Closing reason** (`Subscription.closingReason`): both routes end in `CANCELED`, so the subscription records *why* it ended. It is set exactly while the subscription is `CANCELED` and cleared when it is reopened:
+
+- `EXPIRED` — its period ran out and nobody renewed it, whether it was a plain subscription, a **Session Pack** (exhausting its credits does not close it) or one with a payment pending. The only reason that leaves an **External Plan** renewable.
+- `RADICAL_CANCELLATION` — an administrator cut it short.
+- `ANNULLED` — a **Future Subscription** radically cancelled before it started: it never granted access.
+
+An **External Plan** always closes when its period ends, whatever `cancelAtPeriodEnd` says: the billing CRON never renews it nor turns its trial into a period, `forceRenewal` is refused, and so is `reactivateSubscription` once it is closed.
+
 `adminOverride` can no longer transition to `CANCELED`. The old "replace a recently-cancelled subscription with a pending period" path (`findRecentCanceledWithPendingPeriod` / `replaceCanceledSubscription`, "Vertiente 3") — plus the caller-less `replaceSubscription` machinery — was provably dead once the invariant held and has been deleted. See [ADR 0003](./docs/adr/0003-deferred-only-cancellation.md).

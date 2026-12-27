@@ -76,6 +76,10 @@ export const BAD_REQUEST_ERRORS = {
     'A session pack (plan with sessionCount) cannot have a trial period',
   CANNOT_REACTIVATE_SESSION_PACK:
     'A session pack is single-use and cannot be reactivated. Create a new subscription instead.',
+  CANNOT_REACTIVATE_EXTERNAL_PLAN:
+    'A closed subscription to an external plan cannot be reactivated. An administrator must assign the plan again.',
+  EXTERNAL_PLAN_CANNOT_FORCE_RENEWAL:
+    'A subscription to an external plan cannot be force-renewed: the platform does not charge for it',
   CANNOT_CHANGE_PLAN_WITH_SESSION_PACK:
     'Plan changes into or out of a session pack are not allowed. Cancel and schedule a new subscription instead.',
   CREDIT_DELTA_INVALID: 'delta must be a non-zero integer',
