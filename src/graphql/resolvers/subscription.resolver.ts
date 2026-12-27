@@ -1,3 +1,6 @@
+import { Subscription } from '../../entities/Subscription';
+import { SubscriptionPeriod } from '../../entities/SubscriptionPeriod';
+import { SubscriptionPeriodService } from '../../services/subscription-period.service';
 import { SubscriptionService } from '../../services/subscription.service';
 import { ContextProps } from '../../types/resolvers';
 import { handleError, UnauthorizedError } from '../../utils/errors.util';
@@ -430,10 +433,31 @@ export const adjustSessionCredits = async (
 };
 
 // ═══════════════════════════════════════════
+// CAMPOS DERIVADOS
+// ═══════════════════════════════════════════
+
+const periods = (subscription: Subscription, _: any, context: ContextProps) =>
+  new SubscriptionPeriodService(context.em).listPeriods(subscription);
+
+const periodCount = (
+  subscription: Subscription,
+  _: any,
+  context: ContextProps
+) =>
+  new SubscriptionPeriodService(context.em).countStartedPeriods(subscription);
+
+// ═══════════════════════════════════════════
 // EXPORT
 // ═══════════════════════════════════════════
 
 export const subscriptionResolvers = {
+  Subscription: {
+    periods,
+    periodCount,
+  },
+  SubscriptionPeriod: {
+    invoiceId: (period: SubscriptionPeriod) => period.invoice?.id ?? null,
+  },
   Query: {
     getSubscription: withPermissions(
       subcriptionsPermissions.READ,

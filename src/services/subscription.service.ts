@@ -980,6 +980,10 @@ export class SubscriptionService extends BaseService {
       throw new BadRequestError(BAD_REQUEST_ERRORS.ADMIN_OVERRIDE_NO_CHANGES);
     }
 
+    if (input.status === SubscriptionStatus.ACTIVE) {
+      await this.periods.recordGrantedPeriod(subscription);
+    }
+
     this.appendHistory(
       subscription,
       'admin_override',

@@ -330,6 +330,25 @@ type Subscription {
     remainingCredits: Int
     metadata: JSON
     transactions: [Transaction]
+    """Subscription Periods, del más antiguo al más reciente. Incluye el que aún no ha empezado."""
+    periods: [SubscriptionPeriod!]!
+    """Cuántos periodos han empezado ya."""
+    periodCount: Int!
+}
+
+"""
+Un tramo de acceso concedido a una suscripción: el alta, una renovación o un
+inicio retroactivo. Ver ADR 0007.
+"""
+type SubscriptionPeriod {
+    id: ID!
+    periodStart: DateTime!
+    periodEnd: DateTime!
+    origin: SubscriptionPeriodOrigin!
+    """Reference Price en céntimos al concederlo. Solo en External Plans; es orientativo, no dinero cobrado."""
+    referencePrice: Float
+    """Factura que lo pagó. Solo en planes cobrados por la plataforma."""
+    invoiceId: ID
 }
 
 """

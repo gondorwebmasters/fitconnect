@@ -15,6 +15,7 @@ import { Customer } from './Customer';
 import { Invoice } from './Invoice';
 import { PaymentMethod } from './PaymentMethod';
 import { Plan } from './Plan';
+import { SubscriptionPeriod } from './SubscriptionPeriod';
 import { Transaction } from './Transaction';
 import { User } from './User';
 
@@ -138,6 +139,12 @@ export class Subscription extends BaseEntity {
 
   @OneToMany(() => Invoice, invoice => invoice.subscription)
   invoices = new Collection<Invoice>(this);
+
+  /** Sus **Subscription Periods**. Los escribe `SubscriptionPeriodService`. */
+  @OneToMany(() => SubscriptionPeriod, period => period.subscription, {
+    orderBy: { periodStart: 'asc' },
+  })
+  periods = new Collection<SubscriptionPeriod>(this);
 
   get isActive(): boolean {
     return [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING].includes(
